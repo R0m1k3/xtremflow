@@ -31,6 +31,9 @@ class _MobileSeriesTabState extends ConsumerState<MobileSeriesTab> {
   bool _isSearching = false;
   bool _hasMore = true;
   int _currentOffset = 0;
+  /// Incrémenté quand le filtre change : une page encore en route pour
+  /// l'ancien filtre est ignorée.
+  int _generation = 0;
   static const int _pageSize = 50;
   Timer? _searchDebounce;
 
@@ -81,7 +84,10 @@ class _MobileSeriesTabState extends ConsumerState<MobileSeriesTab> {
 
     try {
       final service = ref.read(xtreamServiceProvider(widget.playlist));
-      final results = await service.searchSeries(query);
+      final results = await service.searchSeries(
+        query,
+        keywords: ref.read(iptvSettingsProvider).seriesKeywords,
+      );
 
       if (mounted && _searchQuery == query) {
         setState(() {
@@ -94,17 +100,33 @@ class _MobileSeriesTabState extends ConsumerState<MobileSeriesTab> {
     }
   }
 
+  /// Filtre de catégories modifié (ou arrivé après l'ouverture de
+  /// l'onglet) : on repart de la première page du catalogue filtré.
+  void _reloadCatalogue() {
+    setState(() {
+      _generation++;
+      _series.clear();
+      _currentOffset = 0;
+      _hasMore = true;
+      _isLoading = false;
+    });
+    _loadMoreSeries();
+  }
+
   Future<void> _loadMoreSeries() async {
     if (_isLoading || !_hasMore || !mounted) return;
 
     setState(() => _isLoading = true);
 
     try {
+      final generation = _generation;
       final service = ref.read(xtreamServiceProvider(widget.playlist));
       final newSeries = await service.getSeriesPaginated(
         offset: _currentOffset,
         limit: _pageSize,
+        keywords: ref.read(iptvSettingsProvider).seriesKeywords,
       );
+      if (generation != _generation) return;
 
       if (mounted) {
         setState(() {
@@ -152,6 +174,12 @@ class _MobileSeriesTabState extends ConsumerState<MobileSeriesTab> {
   @override
   Widget build(BuildContext context) {
     final settings = ref.watch(iptvSettingsProvider);
+    ref.listen(
+      iptvSettingsProvider.select((s) => s.seriesKeywords.join(',')),
+      (previous, next) {
+        if (previous != next) _reloadCatalogue();
+      },
+    );
 
     List<Series> displaySeries;
     if (_searchQuery.isNotEmpty && _searchResults != null) {

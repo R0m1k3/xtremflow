@@ -7,6 +7,7 @@ import 'package:flutter/foundation.dart';
 import '../../../core/models/playlist_config.dart';
 import '../../../core/models/iptv_models.dart';
 import '../models/xtream_models.dart' as xm;
+import '../utils/catalogue.dart';
 import '../../../core/api/authed_http.dart';
 
 /// Limiteur de concurrence minimal (pas de dépendance supplémentaire).
@@ -533,132 +534,134 @@ class XtreamService {
     }
   }
 
-  /// Get movies with pagination support
+  /// Catalogues préparés (filtrés, France devant), un par type et par
+  /// filtre. Un catalogue pèse jusqu'à ~80 Mo chez certains fournisseurs :
+  /// trop gros pour le cache HTTP en mémoire, il était retéléchargé à chaque
+  /// page de 100. On le garde ici une heure, comme le cache HTTP.
+  final Map<String, ({DateTime at, List<Map<String, dynamic>> items})>
+      _catalogues = {};
+  final Map<String, Future<List<Map<String, dynamic>>>> _cataloguesLoading =
+      {};
+  static const _catalogueTtl = Duration(hours: 1);
+
+  Future<List<Map<String, dynamic>>> _catalogue(
+    String action,
+    Future<Map<String, String>> Function() categories,
+    List<String> keywords,
+  ) {
+    final key = '$action|${keywords.join(',')}';
+    final cached = _catalogues[key];
+    if (cached != null &&
+        DateTime.now().difference(cached.at) < _catalogueTtl) {
+      return Future.value(cached.items);
+    }
+    return _cataloguesLoading[key] ??= () async {
+      try {
+        final results = await Future.wait([
+          categories(),
+          _apiGet({'action': action}).then((r) => r.data),
+        ]);
+        final items = prepareCatalogue(
+          results[1] as List<dynamic>,
+          results[0] as Map<String, String>,
+          keywords: keywords,
+        );
+        // Un seul catalogue par type : changer de filtre libère l'ancien.
+        // Catégories introuvables (erreur passagère) : rien n'est gardé,
+        // sinon le filtre écarterait tout pendant une heure.
+        if ((results[0] as Map<String, String>).isNotEmpty) {
+          _catalogues.removeWhere((k, _) => k.startsWith('$action|'));
+          _catalogues[key] = (at: DateTime.now(), items: items);
+        }
+        return items;
+      } finally {
+        _cataloguesLoading.remove(key);
+      }
+    }();
+  }
+
+  /// Get movies with pagination support. [keywords] : filtre de catégories
+  /// des Réglages, appliqué à tout le catalogue avant la pagination.
   Future<List<xm.Movie>> getMoviesPaginated({
     int offset = 0,
     int limit = 100,
+    List<String> keywords = const [],
   }) async {
     if (_currentPlaylist == null) throw Exception('No playlist configured');
 
     try {
-      // Load categories for mapping
-      final categoryMap = await _getVodCategories();
-
-      final response = await _apiGet({'action': 'get_vod_streams'});
-
-      final List<dynamic> allMovies = response.data as List<dynamic>;
-
-      // Apply pagination
-      final endIndex = (offset + limit) > allMovies.length
-          ? allMovies.length
-          : offset + limit;
-      if (offset >= allMovies.length) return [];
-
-      final paginatedMovies = allMovies.sublist(offset, endIndex);
-
-      return paginatedMovies.map((movieData) {
-        final data = movieData as Map<String, dynamic>;
-        final categoryId = data['category_id']?.toString() ?? '';
-        data['category_name'] = categoryMap[categoryId] ?? 'Uncategorized';
-        return xm.Movie.fromJson(data);
-      }).toList();
+      final items =
+          await _catalogue('get_vod_streams', _getVodCategories, keywords);
+      return cataloguePage(items, offset, limit).map(xm.Movie.fromJson).toList();
     } catch (e) {
       throw Exception('Failed to fetch movies: $e');
     }
   }
 
   /// Search movies in the entire catalogue
-  Future<List<xm.Movie>> searchMovies(String query) async {
+  Future<List<xm.Movie>> searchMovies(
+    String query, {
+    List<String> keywords = const [],
+  }) async {
     if (_currentPlaylist == null) throw Exception('No playlist configured');
     if (query.isEmpty) return [];
 
     try {
-      final categoryMap = await _getVodCategories();
-
-      final response = await _apiGet({'action': 'get_vod_streams'});
-
-      final List<dynamic> allMovies = response.data as List<dynamic>;
+      final items =
+          await _catalogue('get_vod_streams', _getVodCategories, keywords);
       final queryLower = query.toLowerCase();
-
-      // Filter by search query
-      return allMovies
-          .where((m) {
-            final name = (m['name']?.toString() ?? '').toLowerCase();
-            return name.contains(queryLower);
-          })
-          .take(100) // Limit results
-          .map((movieData) {
-            final data = movieData as Map<String, dynamic>;
-            final categoryId = data['category_id']?.toString() ?? '';
-            data['category_name'] = categoryMap[categoryId] ?? 'Uncategorized';
-            return xm.Movie.fromJson(data);
-          })
+      return items
+          .where(
+            (m) =>
+                (m['name']?.toString() ?? '').toLowerCase().contains(queryLower),
+          )
+          .take(100)
+          .map(xm.Movie.fromJson)
           .toList();
     } catch (e) {
       return [];
     }
   }
 
-  /// Get series with pagination support (returns flat list)
+  /// Get series with pagination support (returns flat list). [keywords] :
+  /// filtre de catégories des Réglages, appliqué avant la pagination.
   Future<List<xm.Series>> getSeriesPaginated({
     int offset = 0,
     int limit = 100,
+    List<String> keywords = const [],
   }) async {
     if (_currentPlaylist == null) throw Exception('No playlist configured');
 
     try {
-      // Load categories for mapping
-      final categoryMap = await _getSeriesCategories();
-
-      final response = await _apiGet({'action': 'get_series'});
-
-      final List<dynamic> allSeries = response.data as List<dynamic>;
-
-      // Apply pagination
-      final endIndex = (offset + limit) > allSeries.length
-          ? allSeries.length
-          : offset + limit;
-      if (offset >= allSeries.length) return [];
-
-      final paginatedSeries = allSeries.sublist(offset, endIndex);
-
-      return paginatedSeries.map((seriesData) {
-        final data = seriesData as Map<String, dynamic>;
-        final categoryId = data['category_id']?.toString() ?? '';
-        data['category_name'] = categoryMap[categoryId] ?? 'Uncategorized';
-        return xm.Series.fromJson(data);
-      }).toList();
+      final items =
+          await _catalogue('get_series', _getSeriesCategories, keywords);
+      return cataloguePage(items, offset, limit)
+          .map(xm.Series.fromJson)
+          .toList();
     } catch (e) {
       throw Exception('Failed to fetch series: $e');
     }
   }
 
   /// Search series in the entire catalogue
-  Future<List<xm.Series>> searchSeries(String query) async {
+  Future<List<xm.Series>> searchSeries(
+    String query, {
+    List<String> keywords = const [],
+  }) async {
     if (_currentPlaylist == null) throw Exception('No playlist configured');
     if (query.isEmpty) return [];
 
     try {
-      final categoryMap = await _getSeriesCategories();
-
-      final response = await _apiGet({'action': 'get_series'});
-
-      final List<dynamic> allSeries = response.data as List<dynamic>;
+      final items =
+          await _catalogue('get_series', _getSeriesCategories, keywords);
       final queryLower = query.toLowerCase();
-
-      // Filter by search query
-      return allSeries
-          .where((s) {
-            final name = (s['name']?.toString() ?? '').toLowerCase();
-            return name.contains(queryLower);
-          })
-          .take(100) // Limit results
-          .map((seriesData) {
-            final data = seriesData as Map<String, dynamic>;
-            final categoryId = data['category_id']?.toString() ?? '';
-            data['category_name'] = categoryMap[categoryId] ?? 'Uncategorized';
-            return xm.Series.fromJson(data);
-          })
+      return items
+          .where(
+            (s) =>
+                (s['name']?.toString() ?? '').toLowerCase().contains(queryLower),
+          )
+          .take(100)
+          .map(xm.Series.fromJson)
           .toList();
     } catch (e) {
       return [];
