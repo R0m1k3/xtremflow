@@ -75,6 +75,18 @@ class GroupLabel {
     return GroupLabel(name: raw.trim());
   }
 
+  /// Groups tagged France first, then the others; each side keeps the
+  /// provider's order. With 900+ groups, the French ones would otherwise sit
+  /// far down the list.
+  static List<String> franceFirst(Iterable<String> groups) {
+    final france = <String>[];
+    final others = <String>[];
+    for (final g in groups) {
+      (GroupLabel.parse(g).country == 'France' ? france : others).add(g);
+    }
+    return [...france, ...others];
+  }
+
   /// `France · 48 chaînes`, `France`, `48 chaînes` or empty.
   String meta({int? channelCount}) {
     final parts = [
