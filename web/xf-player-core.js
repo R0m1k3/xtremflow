@@ -606,6 +606,7 @@
       // Un aperçu est muet : une piste audio illisible ne le gêne pas.
       if (self.preview) return;
       if (self._destroyed || self._audioFallbackDone) return;
+      if (self.mpegts !== player) return;
       if (self._videoUnsupported(mediaInfo)) {
         self._fallbackTranscoded(player, 'video_codec');
         return;
@@ -635,6 +636,9 @@
     player.on(mpegts.Events.ERROR, function (type, detail) {
       self.log('Erreur MPEG-TS : ' + type + ' / ' + detail);
       if (self._destroyed) return;
+      // Lecteur déjà remplacé (bascule HLS, recréation) : ses dernières
+      // erreurs ne concernent plus ce qui est à l'écran.
+      if (self.mpegts !== player) return;
       if (self.preview) { self._previewFailed(); return; }
       self._stats.errors++;
       self._report('mpegts_error', { detail: type + '/' + detail });
@@ -686,7 +690,10 @@
       self._escalate('erreur MPEG-TS');
       // Recréation propre avec le nouveau profil.
       setTimeout(function () {
-        if (self._destroyed) return;
+        // Bascule sur le flux converti entre-temps (MEDIA_INFO a révélé un
+        // codec illisible) : recréer mpegts.js sur la playlist HLS cassait
+        // l'image qui venait d'apparaître, en boucle (vu en prod sur le HEVC).
+        if (self._destroyed || self.mpegts !== player) return;
         try {
           player.unload();
           player.detachMediaElement();
