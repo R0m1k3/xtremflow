@@ -441,6 +441,8 @@ test('sans preview : comportement inchangé (journal, statut, recréation)', asy
  */
 function codecPlayer({ supported }) {
   const handlers = {};
+  const timers = [];
+  let created = 0;
   const video = {
     addEventListener() {}, removeEventListener() {},
     canPlayType: () => '',
@@ -462,13 +464,14 @@ function codecPlayer({ supported }) {
     mpegts: {
       isSupported: () => true,
       Events: { MEDIA_INFO: 'media_info', ERROR: 'error' },
-      createPlayer: () => fakeMpegts,
+      createPlayer: () => { created++; return fakeMpegts; },
     },
   };
   vm.runInContext(source, vm.createContext({
     window, location: window.location,
     document: { addEventListener() {}, removeEventListener() {} },
-    URLSearchParams, setInterval: () => 0, clearInterval() {}, setTimeout: () => 0, Date,
+    URLSearchParams, setInterval: () => 0, clearInterval() {},
+    setTimeout: (fn) => { timers.push(fn); return timers.length; }, Date,
   }));
   const p = new window.XFPlayer({
     video, url: '/api/live/1687225/turbo.ts?playlist=abc', type: 'live',
@@ -477,7 +480,11 @@ function codecPlayer({ supported }) {
   p._startHls = () => { hls.push(p.url); };
   p._report = () => {};
   p._createMpegts(true);
-  return { p, hls, fire: (t, ...a) => handlers[t](...a), fakeMpegts };
+  return {
+    p, hls, fire: (t, ...a) => handlers[t](...a), fakeMpegts,
+    runTimers: () => timers.splice(0).forEach((fn) => fn()),
+    created: () => created,
+  };
 }
 
 const HEVC = 'hvc1.1.6.L120.90';
@@ -512,4 +519,24 @@ test('erreurs réseau répétées : le secours garde la vidéo d\'origine', () =
   const { hls, fire } = codecPlayer({ supported: () => true });
   for (let i = 0; i < 4; i++) fire('error', 'NetworkError', 'HttpStatusCodeInvalid');
   assert.deepEqual(hls, ['/api/live/1687225/source/playlist.m3u8?playlist=abc']);
+});
+
+test('HEVC : erreur MSE avant MEDIA_INFO, la relance programmée ne casse pas le flux converti', () => {
+  // Journal de prod (FR: TF1 HEVC) : erreur MSE → relance programmée à
+  // +1,2 s ; MEDIA_INFO → bascule sur le flux converti (image OK) ; puis la
+  // relance recréait mpegts.js sur la playlist HLS → « Format non supporté »
+  // en boucle.
+  const { p, hls, fire, runTimers, created } = codecPlayer({ supported: noHevc });
+  fire('error', 'MediaError', 'MediaMSEError');
+  fire('media_info', { hasAudio: true, hasVideo: true, videoCodec: HEVC });
+  assert.deepEqual(hls, ['/api/live/1687225/high/playlist.m3u8?playlist=abc']);
+  const before = created();
+  runTimers();
+  assert.equal(created(), before, 'mpegts.js recréé après la bascule');
+  assert.equal(p.mpegts, null);
+  // Une erreur tardive de l'ancien lecteur ne relance rien non plus.
+  fire('error', 'MediaError', 'FormatUnsupported');
+  runTimers();
+  assert.equal(created(), before);
+  assert.equal(hls.length, 1);
 });
