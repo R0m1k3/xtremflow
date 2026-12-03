@@ -176,7 +176,7 @@ class _LiveTVTabState extends ConsumerState<LiveTVTab>
         ),
       ),
       data: (grouped) {
-        var categories = grouped.keys.toList();
+        var categories = GroupLabel.franceFirst(grouped.keys);
         if (settings.liveTvKeywords.isNotEmpty) {
           categories = categories
               .where((c) => settings.matchesLiveTvFilter(c))
