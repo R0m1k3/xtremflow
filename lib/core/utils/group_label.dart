@@ -82,10 +82,19 @@ class GroupLabel {
     final france = <String>[];
     final others = <String>[];
     for (final g in groups) {
-      (GroupLabel.parse(g).country == 'France' ? france : others).add(g);
+      (isFrance(g) ? france : others).add(g);
     }
     return [...france, ...others];
   }
+
+  /// `FR| Sport`, `FR - Drame`, or a name that starts with the word France
+  /// (`FRANCE SÉRIES`, the series groups of some providers).
+  static bool isFrance(String raw) =>
+      GroupLabel.parse(raw).country == 'France' ||
+      _franceWord.hasMatch(raw);
+
+  static final RegExp _franceWord =
+      RegExp(r'^\s*FRANCE\b', caseSensitive: false);
 
   /// `France · 48 chaînes`, `France`, `48 chaînes` or empty.
   String meta({int? channelCount}) {
