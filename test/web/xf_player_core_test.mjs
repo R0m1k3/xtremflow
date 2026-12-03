@@ -434,3 +434,82 @@ test('sans preview : comportement inchangé (journal, statut, recréation)', asy
   assert.ok(h.timeouts.includes(1200), 'recréation de mpegts.js programmée');
   assert.ok(!h.posted.some((m) => m.type === 'preview_state'));
 });
+
+/**
+ * Lecteur live sur un faux mpegts.js dont on déclenche les événements, avec
+ * un navigateur qui ne décode que ce que `supported` accepte.
+ */
+function codecPlayer({ supported }) {
+  const handlers = {};
+  const video = {
+    addEventListener() {}, removeEventListener() {},
+    canPlayType: () => '',
+    play: () => Promise.resolve(),
+    buffered: { length: 0 },
+    seekable: { length: 0 },
+  };
+  const fakeMpegts = {
+    mediaInfo: null,
+    on(type, fn) { handlers[type] = fn; },
+    attachMediaElement() {}, load() {}, unload() {}, detachMediaElement() {}, destroy() {},
+  };
+  const window = {
+    addEventListener() {}, removeEventListener() {},
+    console: { log() {} },
+    location: { origin: 'https://xf.test', href: 'https://xf.test/', search: '' },
+    parent: { postMessage() {} },
+    MediaSource: { isTypeSupported: (mime) => supported(mime) },
+    mpegts: {
+      isSupported: () => true,
+      Events: { MEDIA_INFO: 'media_info', ERROR: 'error' },
+      createPlayer: () => fakeMpegts,
+    },
+  };
+  vm.runInContext(source, vm.createContext({
+    window, location: window.location,
+    document: { addEventListener() {}, removeEventListener() {} },
+    URLSearchParams, setInterval: () => 0, clearInterval() {}, setTimeout: () => 0, Date,
+  }));
+  const p = new window.XFPlayer({
+    video, url: '/api/live/1687225/turbo.ts?playlist=abc', type: 'live',
+  });
+  const hls = [];
+  p._startHls = () => { hls.push(p.url); };
+  p._report = () => {};
+  p._createMpegts(true);
+  return { p, hls, fire: (t, ...a) => handlers[t](...a), fakeMpegts };
+}
+
+const HEVC = 'hvc1.1.6.L120.90';
+const noHevc = (mime) => !/hvc1|hev1/.test(mime);
+
+test('vidéo HEVC illisible par le navigateur : bascule tout de suite sur un flux converti en H.264', () => {
+  const { hls, fire } = codecPlayer({ supported: noHevc });
+  fire('media_info', { hasAudio: true, hasVideo: true, videoCodec: HEVC });
+  assert.deepEqual(hls, ['/api/live/1687225/high/playlist.m3u8?playlist=abc']);
+});
+
+test('vidéo H.264 : reste sur le flux direct', () => {
+  const { hls, fire } = codecPlayer({ supported: noHevc });
+  fire('media_info', { hasAudio: true, hasVideo: true, videoCodec: 'avc1.640028' });
+  assert.deepEqual(hls, []);
+});
+
+test('erreur MSE sur une vidéo HEVC : pas de 4 essais, conversion H.264 directe', () => {
+  const { hls, fire, fakeMpegts } = codecPlayer({ supported: noHevc });
+  fakeMpegts.mediaInfo = { hasVideo: true, videoCodec: HEVC };
+  fire('error', 'MediaError', 'MediaMSEError');
+  assert.deepEqual(hls, ['/api/live/1687225/high/playlist.m3u8?playlist=abc']);
+});
+
+test('erreurs MSE répétées, codec inconnu : le secours convertit la vidéo (pas de copie)', () => {
+  const { hls, fire } = codecPlayer({ supported: () => true });
+  for (let i = 0; i < 4; i++) fire('error', 'MediaError', 'MediaMSEError');
+  assert.deepEqual(hls, ['/api/live/1687225/high/playlist.m3u8?playlist=abc']);
+});
+
+test('erreurs réseau répétées : le secours garde la vidéo d\'origine', () => {
+  const { hls, fire } = codecPlayer({ supported: () => true });
+  for (let i = 0; i < 4; i++) fire('error', 'NetworkError', 'HttpStatusCodeInvalid');
+  assert.deepEqual(hls, ['/api/live/1687225/source/playlist.m3u8?playlist=abc']);
+});
