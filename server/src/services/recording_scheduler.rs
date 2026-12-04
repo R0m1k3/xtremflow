@@ -994,16 +994,17 @@ impl RecordingScheduler {
         }
     }
 
-    /// Rattrapage des captures restées en `.ts` parce que l'ancienne
-    /// conversion abandonnait sur un paquet audio abîmé : nouvel essai, un
-    /// seul par enregistrement (un second échec change le motif affiché).
+    /// Rattrapage des captures restées en `.ts` à cause d'une conversion
+    /// d'une version précédente (paquet audio abîmé, paquet vidéo sans
+    /// horodatage) : nouvel essai, un seul par enregistrement (un nouvel
+    /// échec change le motif affiché).
     async fn retry_failed_conversions(&self) {
         for recording in self.db.get_finished_recordings_oldest_first() {
             let Some(ts) = recording.file_path.clone() else {
                 continue;
             };
             if recording.status != "completed"
-                || recording.error_reason.as_deref() != Some(LEGACY_CONVERSION_FAILED)
+                || !is_retryable_failure(recording.error_reason.as_deref())
                 || !is_capture(&ts)
                 || !file_has_data(Some(&ts))
                 || self.is_capturing(&recording.id)
@@ -1297,12 +1298,28 @@ async fn stop_signal(active: &ActiveRecording, end: chrono::DateTime<Utc>) {
     }
 }
 
-/// Motif laissé par les versions dont la conversion abandonnait au premier
-/// paquet audio abîmé : ces captures méritent un nouvel essai.
-const LEGACY_CONVERSION_FAILED: &str =
-    "Conversion en MKV impossible : fichier conservé en .ts (lisible tel quel)";
+/// Motifs laissés par les versions précédentes, dont la conversion
+/// abandonnait au premier paquet audio abîmé, puis au premier paquet vidéo
+/// sans horodatage : ces captures méritent un nouvel essai.
+const LEGACY_CONVERSION_FAILED: [&str; 2] = [
+    "Conversion en MKV impossible : fichier conservé en .ts (lisible tel quel)",
+    "Conversion en MKV impossible, même en réencodant l'audio : fichier conservé en .ts",
+];
 const CONVERSION_FAILED: &str =
-    "Conversion en MKV impossible, même en réencodant l'audio : fichier conservé en .ts";
+    "Conversion en MKV impossible : capture conservée en .ts, lisible telle quelle";
+
+fn is_retryable_failure(reason: Option<&str>) -> bool {
+    reason.is_some_and(|r| LEGACY_CONVERSION_FAILED.contains(&r))
+}
+
+/// Filtre FFmpeg qui donne un horodatage aux paquets qui n'en ont pas
+/// (celui du paquet précédent plus sa durée). Le MKV refuse un tel paquet
+/// (« Can't write packet with unknown timestamp ») et FFmpeg abandonne
+/// alors toute la conversion (code 234) : fréquent en HEVC aux reprises du
+/// flux. Sans effet sur les paquets déjà horodatés.
+const FILL_MISSING_TIMESTAMPS: &str = "setts=\
+pts='if(eq(PTS,NOPTS),if(eq(PREV_OUTPTS,NOPTS),0,PREV_OUTPTS+if(DURATION,DURATION,1)),PTS)':\
+dts='if(eq(DTS,NOPTS),if(eq(PREV_OUTDTS,NOPTS),0,PREV_OUTDTS+if(DURATION,DURATION,1)),DTS)'";
 
 /// Conversion d'une capture terminée : chemin final, et motif si le `.ts`
 /// a dû être gardé.
@@ -1393,6 +1410,7 @@ async fn run_remux(
         // flux TV ne tiennent pas dans un MKV et feraient échouer la copie.
         .args(["-map", "0:v?", "-map", "0:a?"])
         .args(codecs)
+        .args(["-bsf", FILL_MISSING_TIMESTAMPS])
         .arg("-y")
         .arg(tmp)
         .stdin(Stdio::null())
@@ -1547,6 +1565,85 @@ mod tests {
         std::fs::write(&mkv, b"y").unwrap();
         let files = RecordingScheduler::files_for(&mkv.to_string_lossy());
         assert!(files.contains(&previous.to_string_lossy().into_owned()));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn seuls_les_anciens_motifs_sont_retentes() {
+        for legacy in LEGACY_CONVERSION_FAILED {
+            assert!(is_retryable_failure(Some(legacy)));
+        }
+        assert!(!is_retryable_failure(Some(CONVERSION_FAILED)));
+        assert!(!is_retryable_failure(None));
+    }
+
+    /// Retire l'horodatage (PTS/DTS) d'un paquet vidéo sur [every] dans un
+    /// `.ts`, dont les trois premiers : les octets restent, en bourrage.
+    fn strip_video_timestamps(ts: &mut [u8], every: usize) {
+        let mut n = 0;
+        for p in ts.chunks_mut(188) {
+            let pid = ((p[1] as usize & 0x1f) << 8) | p[2] as usize;
+            if pid != 256 || p[1] & 0x40 == 0 || p[3] & 0x10 == 0 {
+                continue;
+            }
+            let off = if p[3] & 0x20 != 0 {
+                5 + p[4] as usize
+            } else {
+                4
+            };
+            if p.get(off..off + 3) != Some(&[0, 0, 1][..]) {
+                continue;
+            }
+            n += 1;
+            if n <= 3 || n % every == 0 {
+                p[off + 7] &= 0x3f;
+            }
+        }
+    }
+
+    /// Paquets vidéo sans horodatage (reprise d'un flux HEVC) : la conversion
+    /// abandonnait (code 234), elle doit maintenant aboutir. Ignoré sans FFmpeg
+    /// ni libx264 (le MPEG-2 ne convient pas : FFmpeg y recalcule les horodatages).
+    #[tokio::test]
+    async fn conversion_malgre_des_paquets_sans_horodatage() {
+        let ffmpeg = resolve_ffmpeg_path();
+        let dir = std::env::temp_dir().join(format!("xf_nopts_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let ts = dir.join("capture.ts");
+        let made = std::process::Command::new(&ffmpeg)
+            .args([
+                "-v",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc2=size=320x180:rate=25",
+            ])
+            .args(["-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000"])
+            .args(["-t", "8", "-c:v", "libx264", "-bf", "2", "-c:a", "aac"])
+            .args([
+                "-f",
+                "mpegts",
+                "-streamid",
+                "0:256",
+                "-streamid",
+                "1:257",
+                "-y",
+            ])
+            .arg(&ts)
+            .status();
+        if !made.is_ok_and(|s| s.success()) {
+            eprintln!("FFmpeg ou libx264 absent : test ignoré");
+            std::fs::remove_dir_all(&dir).ok();
+            return;
+        }
+        let mut bytes = std::fs::read(&ts).unwrap();
+        strip_video_timestamps(&mut bytes, 11);
+        std::fs::write(&ts, bytes).unwrap();
+        let mkv = dir.join("capture.mkv");
+        let result = remux_to_mkv(&ts, &mkv, &|line: &str| eprintln!("{line}")).await;
+        assert_eq!(result, Ok(()));
+        assert!(mkv.exists() && !ts.exists());
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
