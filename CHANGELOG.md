@@ -2,6 +2,15 @@
 
 ## Non publié
 
+### 🔌 Session et réseau
+- **Session expirée : retour à l'écran de connexion** avec le message « Session expirée, reconnectez-vous ». L'appli restait ouverte sur des écrans vides ou des « Erreur 401 »
+- **Une coupure de réseau ne déconnecte plus** : au chargement de la page, le jeton n'est effacé que si le serveur le refuse ; sinon la vérification est retentée
+- **Délai d'attente de 60 s** sur les requêtes du guide et des enregistrements : trois requêtes pendues suffisaient à éteindre le guide pour toute l'appli
+- **Recherche en échec distinguée de « aucun résultat »** dans Films et Séries (web et mobile)
+- **Enregistrements** : « arrêté », « supprimé » ou « créé » ne s'affichent plus quand le serveur a refusé ; l'écran Auto NBA ne reste plus figé après une panne de réseau
+- **Administration** : une IPTV refusée par le serveur (adresse invalide, par exemple) affiche le motif et garde la fenêtre ouverte au lieu de se fermer comme si elle était enregistrée
+- Message de connexion clair : « Identifiants incorrects », « Trop de tentatives », « Serveur injoignable »
+
 ### ▶️ Lecteur plus fiable
 - **Une lecture qui échoue le dit, avec un bouton Réessayer** : l'erreur restait dans la page du lecteur, sans bouton, sous des commandes qui affichaient toujours « lecture ». Elle remonte maintenant à l'interface, qui affiche la plaque d'erreur (Réessayer, Chaîne suivante en direct, Retour)
 - **« Connexion… » jusqu'à la première image** en direct : l'indication disparaissait dès la création du lecteur, avant toute image

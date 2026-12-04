@@ -1,30 +1,49 @@
 import 'package:dio/dio.dart';
 import 'package:flutter/foundation.dart';
+
 import 'dart:html' as html;
+
+import 'session_events.dart';
 
 /// API Client for communicating with the backend
 class ApiClient {
   static final ApiClient _instance = ApiClient._internal();
   factory ApiClient() => _instance;
-  
+
   late final Dio _dio;
 
   ApiClient._internal() {
-    _dio = Dio(BaseOptions(
-      baseUrl: _getBaseUrl(),
-      headers: {'Content-Type': 'application/json'},
-      connectTimeout: const Duration(seconds: 60),
-      receiveTimeout: const Duration(seconds: 60),
-    ),);
+    _dio = Dio(
+      BaseOptions(
+        baseUrl: _getBaseUrl(),
+        headers: {'Content-Type': 'application/json'},
+        connectTimeout: const Duration(seconds: 60),
+        receiveTimeout: const Duration(seconds: 60),
+      ),
+    );
 
     // Debug-only logging; request bodies are never logged (login payloads
     // contain passwords).
     if (kDebugMode) {
-      _dio.interceptors.add(LogInterceptor(
-        requestBody: false,
-        responseBody: false,
-      ),);
+      _dio.interceptors.add(
+        LogInterceptor(requestBody: false, responseBody: false),
+      );
     }
+
+    // Session expirée : un seul endroit prévient l'appli (retour à la
+    // connexion). Le 401 du login lui-même est un mauvais mot de passe.
+    _dio.interceptors.add(
+      InterceptorsWrapper(
+        onError: (error, handler) {
+          final path = error.requestOptions.path;
+          if (error.response?.statusCode == 401 &&
+              !path.endsWith('/api/auth/login')) {
+            SessionEvents.notifyExpired();
+          }
+          handler.next(error);
+        },
+      ),
+    );
 
     // Restore token from localStorage on initialization
     _restoreTokenFromStorage();
@@ -34,7 +53,6 @@ class ApiClient {
   void _restoreTokenFromStorage() {
     final storedToken = getStoredToken();
     if (storedToken != null) {
-
       _dio.options.headers['Authorization'] = 'Bearer $storedToken';
     }
   }
@@ -47,7 +65,6 @@ class ApiClient {
 
   /// Set authentication token
   void setToken(String? token) {
-
     if (token != null) {
       _dio.options.headers['Authorization'] = 'Bearer $token';
       // Store in localStorage for persistence
@@ -96,3 +113,27 @@ class ApiClient {
     return _dio.delete(path);
   }
 }
+
+/// Texte d'erreur pour l'utilisateur à partir d'une exception d'[ApiClient].
+String apiErrorMessage(Object error) {
+  if (error is DioException) {
+    final response = error.response;
+    if (response != null) {
+      return serverErrorMessage(response.statusCode, response.data);
+    }
+    switch (error.type) {
+      case DioExceptionType.connectionTimeout:
+      case DioExceptionType.receiveTimeout:
+      case DioExceptionType.sendTimeout:
+        return 'Le serveur ne répond pas';
+      default:
+        return 'Serveur injoignable';
+    }
+  }
+  return 'Erreur inattendue';
+}
+
+/// La requête a-t-elle reçu une réponse du serveur (même en erreur) ? Sinon
+/// c'est une panne de réseau, qui ne dit rien de la session.
+bool isServerAnswer(Object error) =>
+    error is DioException && error.response != null;

@@ -1,6 +1,10 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:html' as html;
+
 import 'package:http/http.dart' as http;
+
+import 'session_events.dart';
 
 /// Client HTTP authentifié pour les routes `/api/*` protégées.
 ///
@@ -68,27 +72,50 @@ class AuthedHttp {
     };
   }
 
+  /// Délai maximal d'une requête. Sans lui, une requête pendue ne rendait
+  /// jamais la main : trois guides bloqués suffisaient à occuper les trois
+  /// places de la file du guide et à l'éteindre pour toute l'appli.
+  static const Duration timeout = Duration(seconds: 60);
+
+  /// Applique le délai et signale une session expirée.
+  static Future<http.Response> _send(Future<http.Response> request) async {
+    final response = await request.timeout(timeout);
+    if (response.statusCode == 401) SessionEvents.notifyExpired();
+    return response;
+  }
+
   static Future<http.Response> get(Uri url, {Map<String, String>? headers}) =>
-      http.get(url, headers: _headers(headers));
+      _send(http.get(url, headers: _headers(headers)));
 
   static Future<http.Response> post(
     Uri url, {
     Map<String, String>? headers,
     Object? body,
-  }) =>
-      http.post(url, headers: _headers(headers), body: body);
+  }) => _send(http.post(url, headers: _headers(headers), body: body));
 
   static Future<http.Response> put(
     Uri url, {
     Map<String, String>? headers,
     Object? body,
-  }) =>
-      http.put(url, headers: _headers(headers), body: body);
+  }) => _send(http.put(url, headers: _headers(headers), body: body));
 
   static Future<http.Response> delete(
     Uri url, {
     Map<String, String>? headers,
     Object? body,
-  }) =>
-      http.delete(url, headers: _headers(headers), body: body);
+  }) => _send(http.delete(url, headers: _headers(headers), body: body));
+
+  /// Texte pour l'utilisateur quand la réponse n'est pas celle attendue.
+  static String failure(http.Response response) {
+    Object? body;
+    try {
+      body = jsonDecode(response.body);
+    } catch (_) {}
+    return serverErrorMessage(response.statusCode, body);
+  }
+
+  /// Texte pour l'utilisateur quand la requête n'a pas abouti.
+  static String describe(Object error) => error is TimeoutException
+      ? 'Le serveur ne répond pas'
+      : 'Serveur injoignable';
 }

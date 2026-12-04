@@ -39,6 +39,7 @@ class _SeriesTabState extends ConsumerState<SeriesTab> {
   bool _isSearching = false;
   bool _hasMore = true;
   int _currentOffset = 0;
+
   /// Incrémenté quand le filtre change : une page encore en route pour
   /// l'ancien filtre est ignorée.
   int _generation = 0;
@@ -113,8 +114,13 @@ class _SeriesTabState extends ConsumerState<SeriesTab> {
         });
       }
     } catch (e) {
-      if (mounted) {
+      if (mounted && _searchQuery == query) {
         setState(() => _isSearching = false);
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(
+            content: Text('Recherche impossible. Vérifiez la connexion.'),
+          ),
+        );
       }
     }
   }
@@ -240,12 +246,12 @@ class _SeriesTabState extends ConsumerState<SeriesTab> {
   @override
   Widget build(BuildContext context) {
     final settings = ref.watch(iptvSettingsProvider);
-    ref.listen(
-      iptvSettingsProvider.select((s) => s.seriesKeywords.join(',')),
-      (previous, next) {
-        if (previous != next) _reloadCatalogue();
-      },
-    );
+    ref.listen(iptvSettingsProvider.select((s) => s.seriesKeywords.join(',')), (
+      previous,
+      next,
+    ) {
+      if (previous != next) _reloadCatalogue();
+    });
 
     final bool showingResults =
         _searchQuery.isNotEmpty && _searchResults != null;

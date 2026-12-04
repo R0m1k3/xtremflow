@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:convert';
 
+import 'package:http/http.dart' as http;
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
@@ -924,7 +925,7 @@ class _RecordingsListViewState extends ConsumerState<_RecordingsListView> {
         });
       } else if (!silent) {
         setState(() {
-          _error = 'Erreur ${response.statusCode}';
+          _error = AuthedHttp.failure(response);
           _isLoading = false;
         });
       }
@@ -943,13 +944,37 @@ class _RecordingsListViewState extends ConsumerState<_RecordingsListView> {
     }
   }
 
-  Future<void> _stopRecording(String id, String title) async {
-    await AuthedHttp.post(Uri.parse('/api/recordings/stop/$id'));
-    _fetchRecordings();
-    if (mounted) {
-      ScaffoldMessenger.of(context)
-          .showSnackBar(SnackBar(content: Text('« $title » arrêté')));
+  /// Exécute une action sur un enregistrement et rend le message d'échec,
+  /// ou `null` si le serveur l'a acceptée. Avant, « arrêté » s'affichait
+  /// même quand la requête avait échoué.
+  Future<String?> _recordingAction(
+    Future<http.Response> Function() call,
+  ) async {
+    try {
+      final response = await call();
+      return response.statusCode >= 200 && response.statusCode < 300
+          ? null
+          : AuthedHttp.failure(response);
+    } catch (e) {
+      return AuthedHttp.describe(e);
     }
+  }
+
+  void _snack(String text) {
+    if (!mounted) return;
+    ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(text)));
+  }
+
+  Future<void> _stopRecording(String id, String title) async {
+    final failure = await _recordingAction(
+      () => AuthedHttp.post(Uri.parse('/api/recordings/stop/$id')),
+    );
+    _fetchRecordings();
+    _snack(
+      failure == null
+          ? '« $title » arrêté'
+          : 'Arrêt de « $title » impossible : $failure',
+    );
   }
 
   /// Demande confirmation avant suppression : l'ancienne corbeille supprimait
@@ -964,8 +989,11 @@ class _RecordingsListViewState extends ConsumerState<_RecordingsListView> {
     );
     if (confirmed != true) return;
 
-    await AuthedHttp.delete(Uri.parse('/api/recordings/$id'));
+    final failure = await _recordingAction(
+      () => AuthedHttp.delete(Uri.parse('/api/recordings/$id')),
+    );
     _fetchRecordings();
+    if (failure != null) _snack('Suppression impossible : $failure');
   }
 
   /// Clé de reprise d'un enregistrement (même convention que le lecteur).
@@ -1472,11 +1500,25 @@ class _SeasonPassesViewState extends State<_SeasonPassesView> {
   }
 
   Future<void> _deletePass(String id, String title) async {
-    await AuthedHttp.delete(Uri.parse('/api/season-passes/$id'));
+    String? failure;
+    try {
+      final r = await AuthedHttp.delete(Uri.parse('/api/season-passes/$id'));
+      if (r.statusCode < 200 || r.statusCode >= 300) {
+        failure = AuthedHttp.failure(r);
+      }
+    } catch (e) {
+      failure = AuthedHttp.describe(e);
+    }
     _loadPasses();
     if (mounted) {
       ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(content: Text('Enregistrement récurrent « $title » supprimé')),
+        SnackBar(
+          content: Text(
+            failure == null
+                ? 'Enregistrement récurrent « $title » supprimé'
+                : 'Suppression impossible : $failure',
+          ),
+        ),
       );
     }
   }
@@ -1522,26 +1564,27 @@ class _SeasonPassesViewState extends State<_SeasonPassesView> {
                   ? '/api/live/$c.ts'
                   : urlCtrl.text.trim();
               Navigator.pop(ctx);
-              final r = await AuthedHttp.post(
-                Uri.parse('/api/season-passes'),
-                headers: {'Content-Type': 'application/json'},
-                body: json.encode({
-                  'show_title': t,
-                  'channel_id': c,
-                  'stream_url': u,
-                }),
-              );
+              String message;
+              try {
+                final r = await AuthedHttp.post(
+                  Uri.parse('/api/season-passes'),
+                  headers: {'Content-Type': 'application/json'},
+                  body: json.encode({
+                    'show_title': t,
+                    'channel_id': c,
+                    'stream_url': u,
+                  }),
+                );
+                message = r.statusCode == 201
+                    ? 'Enregistrement récurrent créé'
+                    : 'Création impossible : ${AuthedHttp.failure(r)}';
+              } catch (e) {
+                message = 'Création impossible : ${AuthedHttp.describe(e)}';
+              }
               _loadPasses();
               if (mounted) {
-                ScaffoldMessenger.of(context).showSnackBar(
-                  SnackBar(
-                    content: Text(
-                      r.statusCode == 201
-                          ? 'Enregistrement récurrent créé'
-                          : 'Erreur : ${r.body}',
-                    ),
-                  ),
-                );
+                ScaffoldMessenger.of(context)
+                    .showSnackBar(SnackBar(content: Text(message)));
               }
             },
           ),
@@ -1821,15 +1864,32 @@ class _AutoNbaViewState extends State<_AutoNbaView> {
     ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(text)));
   }
 
+  /// Requête d'une action Auto NBA. Une panne de réseau rend `null` après
+  /// l'avoir dite : sans cela l'exception laissait `_busy` vrai et l'écran
+  /// figé jusqu'au rechargement de la page.
+  Future<http.Response?> _ruleRequest(
+    Future<http.Response> Function() call,
+  ) async {
+    try {
+      return await call();
+    } catch (e) {
+      _snack(AuthedHttp.describe(e));
+      return null;
+    }
+  }
+
   Future<void> _createRule() async {
     setState(() => _busy = true);
-    final r = await AuthedHttp.post(
-      Uri.parse('/api/auto-rules'),
-      headers: {'Content-Type': 'application/json'},
-      body: json.encode({}),
+    final r = await _ruleRequest(
+      () => AuthedHttp.post(
+        Uri.parse('/api/auto-rules'),
+        headers: {'Content-Type': 'application/json'},
+        body: json.encode({}),
+      ),
     );
     if (!mounted) return;
     setState(() => _busy = false);
+    if (r == null) return;
     if (r.statusCode == 201) {
       final channels = (json.decode(r.body)['channel_ids'] as List).length;
       _snack('Auto NBA activé · $channels chaîne(s) beIN Sports FR');
@@ -1839,19 +1899,21 @@ class _AutoNbaViewState extends State<_AutoNbaView> {
         if (mounted) _load();
       });
     } else {
-      _snack('Erreur : ${r.body}');
+      _snack(AuthedHttp.failure(r));
     }
   }
 
   Future<void> _updateRule(Map<String, dynamic> changes) async {
     final id = _rule?['id'];
     if (id == null) return;
-    final r = await AuthedHttp.put(
-      Uri.parse('/api/auto-rules/$id'),
-      headers: {'Content-Type': 'application/json'},
-      body: json.encode(changes),
+    final r = await _ruleRequest(
+      () => AuthedHttp.put(
+        Uri.parse('/api/auto-rules/$id'),
+        headers: {'Content-Type': 'application/json'},
+        body: json.encode(changes),
+      ),
     );
-    if (!mounted) return;
+    if (!mounted || r == null) return;
     if (r.statusCode == 200) {
       setState(() => _rule = json.decode(r.body) as Map<String, dynamic>);
       // La réconciliation tourne en tâche de fond : relire peu après.
@@ -1859,7 +1921,7 @@ class _AutoNbaViewState extends State<_AutoNbaView> {
         if (mounted) _load();
       });
     } else {
-      _snack('Erreur : ${r.body}');
+      _snack(AuthedHttp.failure(r));
     }
   }
 
@@ -1867,9 +1929,12 @@ class _AutoNbaViewState extends State<_AutoNbaView> {
     final id = _rule?['id'];
     if (id == null) return;
     setState(() => _busy = true);
-    final r = await AuthedHttp.post(Uri.parse('/api/auto-rules/$id/refresh'));
+    final r = await _ruleRequest(
+      () => AuthedHttp.post(Uri.parse('/api/auto-rules/$id/refresh')),
+    );
     if (!mounted) return;
     setState(() => _busy = false);
+    if (r == null) return;
     if (r.statusCode == 200) {
       final body = json.decode(r.body);
       setState(() {
@@ -1878,7 +1943,7 @@ class _AutoNbaViewState extends State<_AutoNbaView> {
       });
       notifyRecordingsChanged();
     } else {
-      _snack('Erreur : ${r.body}');
+      _snack(AuthedHttp.failure(r));
     }
   }
 

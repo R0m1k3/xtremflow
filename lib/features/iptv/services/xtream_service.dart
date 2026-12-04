@@ -1,14 +1,17 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:html' as html;
+
 import 'package:dio/dio.dart';
 import 'package:dio_cache_interceptor/dio_cache_interceptor.dart';
 import 'package:flutter/foundation.dart';
+
 import '../../../core/models/playlist_config.dart';
 import '../../../core/models/iptv_models.dart';
 import '../models/xtream_models.dart' as xm;
 import '../utils/catalogue.dart';
 import '../../../core/api/authed_http.dart';
+import '../../../core/api/session_events.dart';
 
 /// Limiteur de concurrence minimal (pas de dépendance supplémentaire).
 class _Semaphore {
@@ -107,6 +110,12 @@ class XtreamService {
             options.headers['X-Playlist-Id'] = playlistId;
           }
           handler.next(options);
+        },
+        onError: (error, handler) {
+          if (error.response?.statusCode == 401) {
+            SessionEvents.notifyExpired();
+          }
+          handler.next(error);
         },
       ),
     );
@@ -292,18 +301,17 @@ class XtreamService {
 
     final options = refresh
         ? _cacheOptions
-            .copyWith(policy: CachePolicy.refreshForceCache)
-            .toExtra()
+              .copyWith(policy: CachePolicy.refreshForceCache)
+              .toExtra()
         : _cacheOptions.toExtra();
 
     try {
       // Parallelize categories and streams fetching
       final results = await Future.wait([
         _getLiveCategories(),
-        _apiGet(
-          {'action': 'get_live_streams'},
-          options: Options(extra: options),
-        ),
+        _apiGet({
+          'action': 'get_live_streams',
+        }, options: Options(extra: options)),
       ]);
 
       final categoryMap = results[0] as Map<String, String>;
@@ -327,8 +335,10 @@ class XtreamService {
       return groupedChannels;
     } catch (e) {
       // Try to return from local cache if network fails
-      final cached =
-          _loadFromLocalCache<Channel>('live_channels', Channel.fromJson);
+      final cached = _loadFromLocalCache<Channel>(
+        'live_channels',
+        Channel.fromJson,
+      );
       if (cached.isNotEmpty) return cached;
       throw Exception('Failed to fetch live channels: $e');
     }
@@ -379,8 +389,9 @@ class XtreamService {
 
       data.forEach((cat, items) {
         if (items is List) {
-          result[cat] =
-              items.map((i) => fromJson(i as Map<String, dynamic>)).toList();
+          result[cat] = items
+              .map((i) => fromJson(i as Map<String, dynamic>))
+              .toList();
         }
       });
       return result;
@@ -419,18 +430,17 @@ class XtreamService {
 
     final options = refresh
         ? _cacheOptions
-            .copyWith(policy: CachePolicy.refreshForceCache)
-            .toExtra()
+              .copyWith(policy: CachePolicy.refreshForceCache)
+              .toExtra()
         : _cacheOptions.toExtra();
 
     try {
       // Parallelize VOD categories and streams fetching
       final results = await Future.wait([
         _getVodCategories(),
-        _apiGet(
-          {'action': 'get_vod_streams'},
-          options: Options(extra: options),
-        ),
+        _apiGet({
+          'action': 'get_vod_streams',
+        }, options: Options(extra: options)),
       ]);
 
       final categoryMap = results[0] as Map<String, String>;
@@ -455,8 +465,10 @@ class XtreamService {
       return groupedVods;
     } catch (e) {
       // Try to return from local cache if network fails
-      final cached =
-          _loadFromLocalCache<VodItem>('vod_items', VodItem.fromJson);
+      final cached = _loadFromLocalCache<VodItem>(
+        'vod_items',
+        VodItem.fromJson,
+      );
       if (cached.isNotEmpty) return cached;
       throw Exception('Failed to fetch VOD items: $e');
     }
@@ -491,18 +503,15 @@ class XtreamService {
 
     final options = refresh
         ? _cacheOptions
-            .copyWith(policy: CachePolicy.refreshForceCache)
-            .toExtra()
+              .copyWith(policy: CachePolicy.refreshForceCache)
+              .toExtra()
         : _cacheOptions.toExtra();
 
     try {
       // Parallelize Series categories and streams fetching
       final results = await Future.wait([
         _getSeriesCategories(),
-        _apiGet(
-          {'action': 'get_series'},
-          options: Options(extra: options),
-        ),
+        _apiGet({'action': 'get_series'}, options: Options(extra: options)),
       ]);
 
       final categoryMap = results[0] as Map<String, String>;
@@ -527,8 +536,10 @@ class XtreamService {
       return groupedSeries;
     } catch (e) {
       // Try to return from local cache if network fails
-      final cached =
-          _loadFromLocalCache<Series>('series_items', Series.fromJson);
+      final cached = _loadFromLocalCache<Series>(
+        'series_items',
+        Series.fromJson,
+      );
       if (cached.isNotEmpty) return cached;
       throw Exception('Failed to fetch series: $e');
     }
@@ -539,9 +550,8 @@ class XtreamService {
   /// trop gros pour le cache HTTP en mémoire, il était retéléchargé à chaque
   /// page de 100. On le garde ici une heure, comme le cache HTTP.
   final Map<String, ({DateTime at, List<Map<String, dynamic>> items})>
-      _catalogues = {};
-  final Map<String, Future<List<Map<String, dynamic>>>> _cataloguesLoading =
-      {};
+  _catalogues = {};
+  final Map<String, Future<List<Map<String, dynamic>>>> _cataloguesLoading = {};
   static const _catalogueTtl = Duration(hours: 1);
 
   Future<List<Map<String, dynamic>>> _catalogue(
@@ -590,9 +600,16 @@ class XtreamService {
     if (_currentPlaylist == null) throw Exception('No playlist configured');
 
     try {
-      final items =
-          await _catalogue('get_vod_streams', _getVodCategories, keywords);
-      return cataloguePage(items, offset, limit).map(xm.Movie.fromJson).toList();
+      final items = await _catalogue(
+        'get_vod_streams',
+        _getVodCategories,
+        keywords,
+      );
+      return cataloguePage(
+        items,
+        offset,
+        limit,
+      ).map(xm.Movie.fromJson).toList();
     } catch (e) {
       throw Exception('Failed to fetch movies: $e');
     }
@@ -607,19 +624,24 @@ class XtreamService {
     if (query.isEmpty) return [];
 
     try {
-      final items =
-          await _catalogue('get_vod_streams', _getVodCategories, keywords);
+      final items = await _catalogue(
+        'get_vod_streams',
+        _getVodCategories,
+        keywords,
+      );
       final queryLower = query.toLowerCase();
       return items
           .where(
-            (m) =>
-                (m['name']?.toString() ?? '').toLowerCase().contains(queryLower),
+            (m) => (m['name']?.toString() ?? '').toLowerCase().contains(
+              queryLower,
+            ),
           )
           .take(100)
           .map(xm.Movie.fromJson)
           .toList();
     } catch (e) {
-      return [];
+      // Une panne n'est pas « aucun résultat » : l'écran doit pouvoir le dire.
+      throw Exception('Recherche de films impossible : $e');
     }
   }
 
@@ -633,11 +655,16 @@ class XtreamService {
     if (_currentPlaylist == null) throw Exception('No playlist configured');
 
     try {
-      final items =
-          await _catalogue('get_series', _getSeriesCategories, keywords);
-      return cataloguePage(items, offset, limit)
-          .map(xm.Series.fromJson)
-          .toList();
+      final items = await _catalogue(
+        'get_series',
+        _getSeriesCategories,
+        keywords,
+      );
+      return cataloguePage(
+        items,
+        offset,
+        limit,
+      ).map(xm.Series.fromJson).toList();
     } catch (e) {
       throw Exception('Failed to fetch series: $e');
     }
@@ -652,19 +679,24 @@ class XtreamService {
     if (query.isEmpty) return [];
 
     try {
-      final items =
-          await _catalogue('get_series', _getSeriesCategories, keywords);
+      final items = await _catalogue(
+        'get_series',
+        _getSeriesCategories,
+        keywords,
+      );
       final queryLower = query.toLowerCase();
       return items
           .where(
-            (s) =>
-                (s['name']?.toString() ?? '').toLowerCase().contains(queryLower),
+            (s) => (s['name']?.toString() ?? '').toLowerCase().contains(
+              queryLower,
+            ),
           )
           .take(100)
           .map(xm.Series.fromJson)
           .toList();
     } catch (e) {
-      return [];
+      // Une panne n'est pas « aucun résultat » : l'écran doit pouvoir le dire.
+      throw Exception('Recherche de séries impossible : $e');
     }
   }
 
@@ -703,7 +735,8 @@ class XtreamService {
       final info = data['info'] as Map<String, dynamic>?;
 
       // Duration can be in different formats: seconds (int), "HH:MM:SS", or minutes
-      String? durationStr = movieData?['duration']?.toString() ??
+      String? durationStr =
+          movieData?['duration']?.toString() ??
           info?['duration']?.toString() ??
           info?['duration_secs']?.toString();
 

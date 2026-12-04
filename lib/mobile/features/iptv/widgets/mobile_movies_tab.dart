@@ -97,7 +97,14 @@ class _MobileMoviesTabState extends ConsumerState<MobileMoviesTab> {
         });
       }
     } catch (e) {
-      if (mounted) setState(() => _isSearching = false);
+      if (mounted && _searchQuery == query) {
+        setState(() => _isSearching = false);
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(
+            content: Text('Recherche impossible. Vérifiez la connexion.'),
+          ),
+        );
+      }
     }
   }
 

@@ -55,6 +55,12 @@ Future<void> _open(WidgetTester tester, Widget player) async {
 Future<void> _close(WidgetTester tester) async {
   await tester.pumpWidget(const SizedBox());
   await tester.pump(const Duration(seconds: 11));
+  // Les requêtes du guide restent sans réponse ici : on laisse passer leur
+  // délai d'attente (60 s, trois à la fois) pour ne laisser aucune minuterie
+  // derrière le test.
+  for (var i = 0; i < 4; i++) {
+    await tester.pump(const Duration(seconds: 61));
+  }
 }
 
 /// En mode navigateur, Flutter n'imprime pas l'échec : on le fait ici.
