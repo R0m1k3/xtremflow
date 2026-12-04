@@ -73,11 +73,16 @@ fn parse_args() -> Args {
     args
 }
 
+/// Client HTTP sortant. Tous passent par le résolveur anti-SSRF : l'adresse
+/// d'un panneau, d'un flux ou d'un logo vient toujours d'un utilisateur, et
+/// un nom d'hôte peut désigner le réseau local ou changer de cible entre
+/// deux requêtes (`util::ssrf`).
 fn http_client(redirects: reqwest::redirect::Policy) -> reqwest::Client {
     reqwest::Client::builder()
         .redirect(redirects)
         .user_agent("VLC/3.0.18 LibVLC/3.0.18")
         .connect_timeout(Duration::from_secs(30))
+        .dns_resolver(Arc::new(crate::util::ssrf::GuardedResolver::from_env()))
         .build()
         .expect("client HTTP")
 }
@@ -85,6 +90,7 @@ fn http_client(redirects: reqwest::redirect::Policy) -> reqwest::Client {
 #[tokio::main]
 async fn main() {
     let args = parse_args();
+    util::set_local_port(args.port);
     let web_path = args.path.clone();
 
     let db_path =
@@ -92,17 +98,11 @@ async fn main() {
     let db = Arc::new(AppDatabase::open(&db_path).expect("ouverture de la base"));
     db.seed_admin().expect("création du compte admin");
 
-    let http = http_client(reqwest::redirect::Policy::limited(5));
+    // `http` suit les redirections, chacune revérifiée ; les deux autres les
+    // laissent à l'appelant, qui les revalide à la main.
+    let http = http_client(crate::util::ssrf::guarded_redirects());
     let http_manual = http_client(reqwest::redirect::Policy::none());
-    // URL fournies par les clients (proxy d'images / API Xtream) : chaque
-    // adresse résolue est contrôlée à la connexion (anti-SSRF).
-    let http_guarded = reqwest::Client::builder()
-        .redirect(reqwest::redirect::Policy::none())
-        .user_agent("VLC/3.0.18 LibVLC/3.0.18")
-        .connect_timeout(Duration::from_secs(30))
-        .dns_resolver(Arc::new(crate::util::ssrf::GuardedResolver::from_env()))
-        .build()
-        .expect("client HTTP");
+    let http_guarded = http_manual.clone();
 
     // Planificateur d'enregistrements (les season passes résolvent la
     // playlist de leur propriétaire à chaque scan).
@@ -192,6 +192,7 @@ async fn main() {
         allowed_origin: std::env::var("ALLOWED_ORIGIN")
             .ok()
             .filter(|o| !o.is_empty()),
+        cors_allow_localhost: std::env::var("CORS_ALLOW_LOCALHOST").is_ok_and(|v| v == "1"),
         trusted_proxies: std::env::var("TRUSTED_PROXIES")
             .unwrap_or_default()
             .split(',')

@@ -36,6 +36,8 @@ pub struct AppState {
     pub rate_limit: RateLimiter,
     pub login_rate_limit: RateLimiter,
     pub allowed_origin: Option<String>,
+    /// CORS_ALLOW_LOCALHOST=1 : origines `localhost` admises (développement).
+    pub cors_allow_localhost: bool,
     pub trusted_proxies: Vec<String>,
 }
 

@@ -28,14 +28,11 @@ pub async fn handle(state: &AppState, req: &Req) -> Resp {
         return http::json(403, &json!({"error": "No playlist configured"}));
     };
 
-    let Ok(mut target) = reqwest::Url::parse(&format!("{}/player_api.php", playlist.dns)) else {
+    let Some(mut target) = playlist.api_url("player_api.php", &[]) else {
         return http::json(500, &json!({"error": "Upstream Xtream API error"}));
     };
     {
         let mut pairs = target.query_pairs_mut();
-        pairs.clear();
-        pairs.append_pair("username", &playlist.username);
-        pairs.append_pair("password", &playlist.password);
         // Ordre et dédoublonnage de la query cliente, comme `queryParameters`.
         let mut seen = Vec::new();
         for (key, _) in url::form_urlencoded::parse(req.query.as_bytes()) {

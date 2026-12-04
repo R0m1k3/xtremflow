@@ -61,13 +61,14 @@ pub struct EpgApi {
 /// de toutes les chaînes en une requête, réutilisée pendant des heures.
 pub fn default_panel_xmltv(client: reqwest::Client) -> PanelXmltvBuilder {
     Arc::new(move |playlist: &PlaylistConfig| {
-        let enc = |s: &str| url::form_urlencoded::byte_serialize(s.as_bytes()).collect::<String>();
-        let mut config = XmltvConfig::new(vec![format!(
-            "{}/xmltv.php?username={}&password={}",
-            playlist.dns,
-            enc(&playlist.username),
-            enc(&playlist.password)
-        )]);
+        // Adresse refusée : aucune source, le guide du panneau reste vide.
+        let mut config = XmltvConfig::new(
+            playlist
+                .api_url("xmltv.php", &[])
+                .map(String::from)
+                .into_iter()
+                .collect(),
+        );
         config.refresh_interval = Duration::from_secs(3 * 3600);
         // Guide facultatif : pas plusieurs minutes d'attente sur un panneau lent.
         config.download_timeout = Duration::from_secs(90);
@@ -406,12 +407,14 @@ impl EpgApi {
         // universelle. `get_epg` manque sur beaucoup de panneaux, qui
         // renvoient alors le payload d'authentification.
         for action in ["get_simple_data_table", "get_short_epg"] {
-            let url = format!(
-                "{}/player_api.php?username={}&password={}&action={action}&stream_id={channel_id}",
-                playlist.dns, playlist.username, playlist.password
-            );
+            let Some(url) = playlist.api_url(
+                "player_api.php",
+                &[("action", action), ("stream_id", channel_id)],
+            ) else {
+                return Vec::new();
+            };
             let fetch = async {
-                let response = self.inner.http.get(&url).send().await?;
+                let response = self.inner.http.get(url).send().await?;
                 let status = response.status().as_u16();
                 Ok::<_, reqwest::Error>((status, response.bytes().await?))
             };
@@ -499,12 +502,11 @@ impl EpgApi {
 }
 
 async fn load_channel_map(client: &reqwest::Client, playlist: &PlaylistConfig) -> ChannelMap {
-    let url = format!(
-        "{}/player_api.php?username={}&password={}&action=get_live_streams",
-        playlist.dns, playlist.username, playlist.password
-    );
+    let Some(url) = playlist.api_url("player_api.php", &[("action", "get_live_streams")]) else {
+        return ChannelMap::default();
+    };
     let fetch = async {
-        let response = client.get(&url).send().await?;
+        let response = client.get(url).send().await?;
         let status = response.status().as_u16();
         Ok::<_, reqwest::Error>((status, response.bytes().await?))
     };
@@ -554,11 +556,10 @@ async fn load_categories(
     client: &reqwest::Client,
     playlist: &PlaylistConfig,
 ) -> HashMap<String, String> {
-    let url = format!(
-        "{}/player_api.php?username={}&password={}&action=get_live_categories",
-        playlist.dns, playlist.username, playlist.password
-    );
-    let fetch = async { client.get(&url).send().await?.bytes().await };
+    let Some(url) = playlist.api_url("player_api.php", &[("action", "get_live_categories")]) else {
+        return HashMap::new();
+    };
+    let fetch = async { client.get(url).send().await?.bytes().await };
     match tokio::time::timeout(Duration::from_secs(30), fetch).await {
         Ok(Ok(body)) => parse_categories(&body),
         Ok(Err(e)) => {

@@ -659,10 +659,9 @@ impl Streaming {
         let Some(playlist) = state.get_playlist(req) else {
             return http::text(403, "No playlist");
         };
-        let target = format!(
-            "{}/live/{}/{}/{stream_id}.ts",
-            playlist.dns, playlist.username, playlist.password
-        );
+        let Some(target) = playlist.media_url("live", &format!("{stream_id}.ts")) else {
+            return http::text(403, "Invalid playlist address");
+        };
         let use_gpu = state.db.is_nvidia_gpu_enabled();
         let session_id = format!("live_{}_{stream_id}_{quality}", playlist.tag());
         if !self.sessions.contains(&session_id) {
@@ -695,6 +694,8 @@ impl Streaming {
                 "1000000",
                 "-analyzeduration",
                 "1000000",
+                "-protocol_whitelist",
+                crate::util::NETWORK_PROTOCOLS,
                 "-i",
             ]));
             args.push(target.clone());
@@ -754,10 +755,9 @@ impl Streaming {
         let Some(playlist) = state.get_playlist(req) else {
             return http::text(403, "No playlist");
         };
-        let target = format!(
-            "{}/live/{}/{}/{stream_id}.ts",
-            playlist.dns, playlist.username, playlist.password
-        );
+        let Some(target) = playlist.media_url("live", &format!("{stream_id}.ts")) else {
+            return http::text(403, "Invalid playlist address");
+        };
         // Un identifiant par requête : deux onglets sur la même chaîne sont
         // deux connexions distinctes chez le fournisseur. `preview=1` : aperçu
         // muet du Direct, connexion cédable (voir register_upstream).
@@ -792,6 +792,8 @@ impl Streaming {
             "1000000",
             "-analyzeduration",
             "1000000",
+            "-protocol_whitelist",
+            crate::util::NETWORK_PROTOCOLS,
             "-i",
         ]);
         args.push(target);
@@ -901,13 +903,15 @@ impl Streaming {
     /// reprise, le `MediaSource` du navigateur s'arrête net (« ça coupe au
     /// bout de 30 s ») : on rouvre la source tant que le client écoute.
     async fn direct_proxy(&self, state: &AppState, req: &Req, stream_id: &str) -> Resp {
+        if !is_valid_stream_id(stream_id) {
+            return http::text(400, "Invalid stream ID");
+        }
         let Some(playlist) = state.get_playlist(req) else {
             return http::text(403, "No playlist");
         };
-        let target = format!(
-            "{}/live/{}/{}/{stream_id}.ts",
-            playlist.dns, playlist.username, playlist.password
-        );
+        let Some(target) = playlist.media_url("live", &format!("{stream_id}.ts")) else {
+            return http::text(403, "Invalid playlist address");
+        };
         println!(
             "[Live Proxy] Forwarding {stream_id}: {}",
             redact_url(&target)
@@ -1074,13 +1078,13 @@ impl Streaming {
         };
         // Extension réelle (`container_extension`) : le panneau refuse un
         // `.mkv` imposé à un film stocké en `.mp4`.
-        let target = format!(
-            "{}/{base_path}/{}/{}/{stream_id}.{}",
-            playlist.dns,
-            playlist.username,
-            playlist.password,
+        let file = format!(
+            "{stream_id}.{}",
             vod_container_extension(params.get("ext").map(String::as_str))
         );
+        let Some(target) = playlist.media_url(base_path, &file) else {
+            return http::text(403, "Invalid playlist address");
+        };
         let use_gpu = state.db.is_nvidia_gpu_enabled();
         let session_id = format!("vod_{}_{stream_id}_{quality}", playlist.tag());
         if !self.sessions.contains(&session_id) {
@@ -1116,6 +1120,8 @@ impl Streaming {
                 "2000000",
                 "-probesize",
                 "5000000",
+                "-protocol_whitelist",
+                crate::util::NETWORK_PROTOCOLS,
                 "-i",
             ]));
             args.push(target.clone());
@@ -1173,23 +1179,44 @@ impl Streaming {
         }
         match segments(rest).as_slice() {
             [id, "playlist.m3u8"] => self.recording_playlist(state, req, id).await,
-            [id, offset_key, segment] => self.recording_segment(id, offset_key, segment).await,
+            [id, offset_key, segment] => {
+                self.recording_segment(state, req, id, offset_key, segment)
+                    .await
+            }
             // Compat : playlist d'avant les offsets, encore en cache.
             [id, segment] => {
-                self.recording_segment(id, &recording_offset_key(0), segment)
+                self.recording_segment(state, req, id, &recording_offset_key(0), segment)
                     .await
             }
             _ => http::not_found(),
         }
     }
 
-    async fn recording_segment(&self, id: &str, offset_key: &str, segment: &str) -> Resp {
+    async fn recording_segment(
+        &self,
+        state: &AppState,
+        req: &Req,
+        id: &str,
+        offset_key: &str,
+        segment: &str,
+    ) -> Resp {
         if !is_valid_stream_id(id)
             || parse_recording_offset_key(offset_key).is_none()
             || segment.contains("..")
             || segment.contains('/')
         {
             return http::text(400, "Invalid request");
+        }
+        // Mêmes droits que la playlist : un compte ne lit que ses
+        // enregistrements (admin : tous).
+        if let Some(user) = &req.user
+            && !user.is_admin
+            && state
+                .db
+                .get_recording_by_id(id)
+                .is_none_or(|r| r.user_id != user.id)
+        {
+            return http::text(403, "Forbidden");
         }
         let session_id = format!("rec_{id}_{offset_key}");
         self.sessions.touch(&session_id);

@@ -76,8 +76,19 @@ pub fn is_forbidden_host_literal(host: &str) -> bool {
     lower.parse::<IpAddr>().is_ok_and(is_forbidden_ip)
 }
 
+/// Hôte refusé sur sa seule écriture, sauf s'il figure dans
+/// PROXY_ALLOW_PRIVATE_HOSTS (panneau du réseau local).
+pub fn is_blocked_host_literal(host: &str) -> bool {
+    is_forbidden_host_literal(host) && !GuardedResolver::from_env().allows_private(host)
+}
+
 /// Noms d'hôtes admis malgré une adresse privée (PROXY_ALLOW_PRIVATE_HOSTS).
 fn private_allowlist_from_env() -> Vec<String> {
+    // Tests : les faux panneaux écoutent sur 127.0.0.1. Les refus se testent
+    // avec les autres adresses internes (127.0.0.2, 10.x, localhost…).
+    #[cfg(test)]
+    return vec!["127.0.0.1".to_string()];
+    #[cfg(not(test))]
     std::env::var("PROXY_ALLOW_PRIVATE_HOSTS")
         .unwrap_or_default()
         .split(',')
@@ -128,7 +139,11 @@ impl GuardedResolver {
     }
 
     fn allows_private(&self, host: &str) -> bool {
-        let host = host.trim_end_matches('.').to_lowercase();
+        let host = host
+            .trim_start_matches('[')
+            .trim_end_matches(']')
+            .trim_end_matches('.')
+            .to_lowercase();
         self.allow_private.contains(&host)
     }
 
@@ -174,6 +189,66 @@ impl GuardedResolver {
         }
         Ok(url)
     }
+}
+
+/// Adresse d'un panneau IPTV (`serverUrl` / `dns` d'une playlist), contrôlée
+/// SANS résolution DNS : http(s), un hôte qui n'est pas visiblement interne,
+/// ni identifiants, ni query, ni fragment.
+///
+/// POURQUOI : cette valeur préfixe toutes les URL envoyées au panneau et à
+/// FFmpeg. Un `#` y renvoyait `/player_api.php` dans le fragment — le serveur
+/// relayait alors au client le contenu de n'importe quelle URL —, et un
+/// schéma `file:` ou `concat:` arrivait tel quel en argument `-i`.
+pub fn check_panel_url(raw: &str) -> Result<url::Url, String> {
+    let raw = raw.trim();
+    if raw.is_empty() || raw.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return Err("adresse du serveur invalide".into());
+    }
+    let url = url::Url::parse(raw).map_err(|_| "adresse du serveur invalide".to_string())?;
+    if url.scheme() != "http" && url.scheme() != "https" {
+        return Err("adresse du serveur : seules les URL http(s) sont acceptées".into());
+    }
+    if !url.username().is_empty() || url.password().is_some() {
+        return Err("adresse du serveur : pas d'identifiants dans l'URL".into());
+    }
+    if url.query().is_some() || url.fragment().is_some() {
+        return Err("adresse du serveur : ni « ? » ni « # » dans l'URL".into());
+    }
+    let host = url
+        .host_str()
+        .filter(|h| !h.is_empty())
+        .ok_or_else(|| "adresse du serveur sans hôte".to_string())?;
+    if is_forbidden_host_literal(host) && !GuardedResolver::from_env().allows_private(host) {
+        return Err(format!(
+            "adresse du serveur : accès à l'hôte {host} interdit (réseau local : PROXY_ALLOW_PRIVATE_HOSTS)"
+        ));
+    }
+    Ok(url)
+}
+
+/// Politique de redirection des clients HTTP sortants : cinq sauts au plus,
+/// http(s) seulement, jamais vers une adresse IP littérale interne. Les NOMS
+/// d'hôtes des sauts sont jugés par [`GuardedResolver`] à la connexion.
+pub fn guarded_redirects() -> reqwest::redirect::Policy {
+    let allow_private = private_allowlist_from_env();
+    reqwest::redirect::Policy::custom(move |attempt| {
+        if attempt.previous().len() > 5 {
+            return attempt.error("trop de redirections");
+        }
+        let scheme = attempt.url().scheme();
+        if scheme != "http" && scheme != "https" {
+            return attempt.error("redirection vers un schéma interdit");
+        }
+        let host = attempt.url().host_str().unwrap_or("").to_string();
+        let bare = host
+            .trim_start_matches('[')
+            .trim_end_matches(']')
+            .to_lowercase();
+        if is_forbidden_host_literal(&host) && !allow_private.contains(&bare) {
+            return attempt.error("redirection vers un hôte interne");
+        }
+        attempt.follow()
+    })
 }
 
 /// URL de flux d'un enregistrement, contrôlée SANS résolution DNS (routes
@@ -344,7 +419,7 @@ mod tests {
             "file:///etc/passwd",
             "concat:/a|/b",
             "-f lavfi",
-            "http://127.0.0.1:8089/api/xtream/x",
+            "http://127.0.0.2:8089/api/xtream/x",
             "http://169.254.169.254/latest/meta-data/",
             "http://[::ffff:10.0.0.1]/x",
             "http://localhost/x",

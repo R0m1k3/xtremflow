@@ -205,10 +205,7 @@ impl AccountLimits {
         let fetch: FetchLimit = Arc::new(move |p: PlaylistConfig| {
             let client = client.clone();
             Box::pin(async move {
-                let mut url = reqwest::Url::parse(&format!("{}/player_api.php", p.dns)).ok()?;
-                url.query_pairs_mut()
-                    .append_pair("username", &p.username)
-                    .append_pair("password", &p.password);
+                let url = p.api_url("player_api.php", &[])?;
                 let send = client
                     .get(url)
                     .header("User-Agent", "VLC/3.0.18 LibVLC/3.0.18")

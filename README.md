@@ -88,12 +88,13 @@ L'image publiée est `ghcr.io/r0m1k3/xtremflow:latest`.
 | `MIN_FREE_DISK_MB` | `500` | Espace libre minimal pour démarrer une capture |
 | `RECORDINGS_QUOTA_GB` | `0` (désactivé) | Quota du dossier d'enregistrements (les plus anciens enregistrements terminés partent en premier) |
 | `TRUSTED_PROXIES` | *(vide : aucun)* | IP ou plages CIDR (ex. `172.18.0.0/16`) des reverse proxies dont l'en-tête `X-Forwarded-For` est pris en compte, lu de droite à gauche. Vide : le serveur retient l'IP de la connexion |
-| `PROXY_ALLOW_PRIVATE_HOSTS` | *(vide)* | Noms d'hôtes du réseau local que le proxy `/api/xtream/` et les captures peuvent joindre malgré la protection anti-SSRF (panneau IPTV local) |
+| `PROXY_ALLOW_PRIVATE_HOSTS` | *(vide)* | Noms d'hôtes ou adresses IP du réseau local, séparés par des virgules, que le serveur peut joindre malgré la protection anti-SSRF (panneau IPTV local) |
+| `CORS_ALLOW_LOCALHOST` | *(vide)* | `1` : accepte les origines `localhost` (développement du front sur un autre port). À laisser vide en production |
 
 ### Reverse proxy et réseau local
 
 - Derrière un reverse proxy (Nginx, Traefik, Caddy…), définissez `TRUSTED_PROXIES` avec l'IP ou le réseau Docker du proxy. Sans cela, tous les clients partagent l'IP du proxy pour la limite de requêtes (600 par minute) et la limite de tentatives de connexion (10 par minute).
-- Le proxy `/api/xtream/<url>` et les adresses de flux des enregistrements refusent toute adresse privée, loopback, link-local (métadonnées cloud), CGNAT ou réservée, y compris quand un nom de domaine y mène (contrôle au moment de la connexion). Un panneau IPTV hébergé sur le réseau local doit donc figurer dans `PROXY_ALLOW_PRIVATE_HOSTS`.
+- L'adresse du serveur IPTV d'une playlist, le proxy `/api/xtream/<url>` et les adresses de flux des enregistrements refusent toute adresse privée, loopback, link-local (métadonnées cloud), CGNAT ou réservée, y compris quand un nom de domaine y mène (contrôle au moment de la connexion). Un panneau IPTV hébergé sur le réseau local doit donc figurer dans `PROXY_ALLOW_PRIVATE_HOSTS`.
 
 ## Développement local
 

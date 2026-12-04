@@ -51,10 +51,17 @@ pub async fn open(
     if needs_ffmpeg(url) {
         return open_ffmpeg(url, ffmpeg, log);
     }
-    let response = http
+    let mut request = http
         .get(url)
         .header("User-Agent", "VLC/3.0.18 LibVLC/3.0.18")
-        .header("Accept", "*/*")
+        .header("Accept", "*/*");
+    if crate::util::is_internal_url(url) {
+        request = request.header(
+            crate::util::INTERNAL_TOKEN_HEADER,
+            crate::util::internal_token(),
+        );
+    }
+    let response = request
         .send()
         .await
         .map_err(|e| redact_url(&format!("connexion impossible : {e}")))?;
@@ -78,25 +85,34 @@ impl Drop for KillOnDrop {
 }
 
 fn open_ffmpeg(url: &str, ffmpeg: &str, log: LogSink) -> Result<ByteStream, String> {
-    let mut child = tokio::process::Command::new(ffmpeg)
+    let mut command = tokio::process::Command::new(ffmpeg);
+    command.args([
+        "-hide_banner",
+        "-nostats",
+        "-loglevel",
+        "warning",
+        "-user_agent",
+        "VLC/3.0.18 LibVLC/3.0.18",
+        "-rw_timeout",
+        "30000000",
+        // L'URL vient d'un client : réseau seulement, jamais `file:`,
+        // `concat:`… ni depuis une playlist HLS qu'elle désignerait.
+        "-protocol_whitelist",
+        crate::util::NETWORK_PROTOCOLS,
+    ]);
+    if crate::util::is_internal_url(url) {
+        command.args([
+            "-headers",
+            &format!(
+                "{}: {}\r\n",
+                crate::util::INTERNAL_TOKEN_HEADER,
+                crate::util::internal_token()
+            ),
+        ]);
+    }
+    let mut child = command
         .args([
-            "-hide_banner",
-            "-nostats",
-            "-loglevel",
-            "warning",
-            "-user_agent",
-            "VLC/3.0.18 LibVLC/3.0.18",
-            "-rw_timeout",
-            "30000000",
-            "-i",
-            url,
-            "-map",
-            "0",
-            "-c",
-            "copy",
-            "-f",
-            "mpegts",
-            "pipe:1",
+            "-i", url, "-map", "0", "-c", "copy", "-f", "mpegts", "pipe:1",
         ])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())

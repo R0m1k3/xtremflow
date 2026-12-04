@@ -530,6 +530,14 @@ impl AppDatabase {
             .unwrap_or_default()
     }
 
+    pub fn count_admins(&self) -> i64 {
+        self.lock()
+            .query_row("SELECT COUNT(*) FROM users WHERE is_admin = 1", [], |r| {
+                r.get(0)
+            })
+            .unwrap_or(0)
+    }
+
     pub fn update_user_admin_status(&self, user_id: &str, is_admin: bool) -> DbResult<()> {
         self.lock().execute(
             "UPDATE users SET is_admin = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?",
@@ -590,6 +598,15 @@ impl AppDatabase {
         let _ = self
             .lock()
             .execute("DELETE FROM sessions WHERE token = ?", [token]);
+    }
+
+    /// Ferme les sessions d'un compte (changement de mot de passe), sauf
+    /// `keep` : celle de la personne qui fait le changement.
+    pub fn delete_sessions_for_user(&self, user_id: &str, keep: Option<&str>) {
+        let _ = self.lock().execute(
+            "DELETE FROM sessions WHERE user_id = ? AND token != ?",
+            params![user_id, keep.unwrap_or("")],
+        );
     }
 
     pub fn clean_expired_sessions(&self) {
