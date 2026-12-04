@@ -2,6 +2,16 @@
 
 ## Non publié
 
+### ▶️ Lecteur plus fiable
+- **Une lecture qui échoue le dit, avec un bouton Réessayer** : l'erreur restait dans la page du lecteur, sans bouton, sous des commandes qui affichaient toujours « lecture ». Elle remonte maintenant à l'interface, qui affiche la plaque d'erreur (Réessayer, Chaîne suivante en direct, Retour)
+- **« Connexion… » jusqu'à la première image** en direct : l'indication disparaissait dès la création du lecteur, avant toute image
+- **Son coupé qui reste coupé après un zap** : volume et vitesse partent quand le lecteur se dit prêt, plus à l'aveugle après 500 ms
+- **Zapper vite n'ouvre qu'un flux** : plusieurs appuis rapprochés ouvraient une connexion par appui chez le fournisseur. Les messages d'un lecteur déjà remplacé (zap, changement de qualité, reprise) sont ignorés
+- **Lecteur bloqué après un échec de reprise** : la barre de lecture et les sauts ne répondaient plus
+- **Raccourcis** : touche Retour des télécommandes, touches média (lecture, pause, stop, avance et retour rapides, chaîne ±, volume ±), ↑/↓ pour le volume hors direct, numéro de chaîne au clavier en direct, Page préc./suiv. pour zapper
+- Plein écran de secours pris en charge par le lecteur quand le navigateur refuse celui de la page
+- **Tests** : dialogue entre l'interface et le lecteur vérifié dans un navigateur (`flutter test --platform chrome test/chrome`), messages du lecteur côté JavaScript, logique des raccourcis
+
 ### 🎬 Interface web « Salle obscure » (v1.1.0)
 - **Même charte que xtremobile** : palette graphite, un seul accent (le bleu du logo), rouge réservé à la progression du programme en cours ; police Figtree embarquée (400/500/600, plus aucune requête vers Google Fonts) ; cartes en verre sans flou ; élément focalisé en carte claire. Tous les libellés en français
 - **Barre latérale** repliée (88 px, icônes) qui se déplie au survol ou au focus clavier (240 px, libellés) : Rechercher, Direct, Films, Séries, Enregistrements, IPTV active, Réglages, Compte

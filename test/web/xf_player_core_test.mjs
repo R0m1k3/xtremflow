@@ -319,6 +319,7 @@ async function startedPlayer({ search }) {
   const timeouts = [];
   const created = [];
   const videoListeners = {};
+  const windowListeners = {};
   const bodyClasses = new Set();
   const video = {
     addEventListener(type, fn) { (videoListeners[type] ||= []).push(fn); },
@@ -338,7 +339,8 @@ async function startedPlayer({ search }) {
     body: { classList: { add: (c) => bodyClasses.add(c) } },
   };
   const window = {
-    addEventListener() {}, removeEventListener() {},
+    addEventListener(type, fn) { (windowListeners[type] ||= []).push(fn); },
+    removeEventListener() {},
     console: { log() {} },
     location: { origin: 'https://xf.test', href: 'https://xf.test/', search },
     parent: { postMessage: (msg) => posted.push(msg) },
@@ -378,7 +380,10 @@ async function startedPlayer({ search }) {
   await player.start();
   await new Promise((r) => setImmediate(r));
   const fire = (type) => (videoListeners[type] || []).forEach((fn) => fn());
-  return { player, video, posted, fetches, timeouts, created, fire, bodyClasses };
+  /** Commande envoyée par le parent Flutter (même origine). */
+  const command = (data, origin = 'https://xf.test') =>
+    (windowListeners.message || []).forEach((fn) => fn({ origin, data }));
+  return { player, video, posted, fetches, timeouts, created, fire, command, bodyClasses };
 }
 
 test('aperçu : muet, sans interface, profil figé, aucun journal player-log', async () => {
@@ -428,11 +433,57 @@ test('sans preview : comportement inchangé (journal, statut, recréation)', asy
   assert.ok(!h.bodyClasses.has('xf-preview'));
   assert.ok(h.fetches.includes('/api/player-log'));
   h.fire('playing');
-  assert.deepEqual(plain(h.posted), [{ type: 'playback_status', status: 'playing' }]);
+  assert.deepEqual(plain(h.posted), [
+    { type: 'player_ready' },
+    { type: 'playback_status', status: 'playing' },
+  ]);
   h.created[0].handlers.error('NetworkError', 'HttpStatusCodeInvalid');
   assert.equal(h.player._destroyed, false);
   assert.ok(h.timeouts.includes(1200), 'recréation de mpegts.js programmée');
   assert.ok(!h.posted.some((m) => m.type === 'preview_state'));
+});
+
+test('prêt : le parent est prévenu dès que les commandes sont écoutées', async () => {
+  const h = await startedPlayer({ search: '' });
+  assert.deepEqual(plain(h.posted), [{ type: 'player_ready' }]);
+  // Volume et vitesse envoyés en réponse sont appliqués.
+  h.command({ type: 'set_volume', value: 0 });
+  h.command({ type: 'set_rate', value: 1.5 });
+  assert.equal(h.video.muted, true);
+  assert.equal(h.video.playbackRate, 1.5);
+});
+
+test('génération : chaque message porte le numéro d\'iframe donné par le parent', async () => {
+  const h = await startedPlayer({ search: '?gen=7' });
+  h.fire('playing');
+  h.player.reportFatal('Flux indisponible');
+  assert.deepEqual(plain(h.posted), [
+    { type: 'player_ready', gen: '7' },
+    { type: 'playback_status', status: 'playing', gen: '7' },
+    { type: 'playback_error', message: 'Flux indisponible', gen: '7' },
+  ]);
+});
+
+test('erreur définitive : remontée au parent, jamais depuis un aperçu', async () => {
+  const h = await startedPlayer({ search: '' });
+  h.player.reportFatal('Format non supporté');
+  assert.deepEqual(plain(h.posted).at(-1), {
+    type: 'playback_error', message: 'Format non supporté',
+  });
+  const preview = await startedPlayer({ search: '?preview=1' });
+  preview.player.reportFatal('x');
+  assert.deepEqual(plain(preview.posted), []);
+});
+
+test('plein écran de secours : demandé sur la vidéo', async () => {
+  const h = await startedPlayer({ search: '' });
+  let asked = 0;
+  h.video.requestFullscreen = () => { asked++; };
+  h.command({ type: 'request_fullscreen' });
+  assert.equal(asked, 1);
+  // Commande d'une autre origine : ignorée.
+  h.command({ type: 'request_fullscreen' }, 'https://ailleurs.test');
+  assert.equal(asked, 1);
 });
 
 /**
