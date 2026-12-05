@@ -133,10 +133,10 @@ fn me(state: &SharedState, req: &Req) -> Resp {
     let Some(token) = extract_token(req) else {
         return error_json(401, "Unauthorized");
     };
-    let Some(session) = state.db.find_session_by_token(&token) else {
+    let Some(auth) = state.db.authenticate_token(&token) else {
         return error_json(401, "Invalid or expired session");
     };
-    match state.db.find_user_by_id(&session.user_id) {
+    match auth.user {
         Some(user) => json(200, &json!({"user": user.to_json()})),
         None => error_json(404, "User not found"),
     }
