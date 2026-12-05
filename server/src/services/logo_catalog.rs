@@ -427,6 +427,7 @@ pub fn match_logo_key<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::util::LockExt;
     use axum::Router;
     use axum::http::{StatusCode, Uri};
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -548,7 +549,7 @@ mod tests {
             let log = Arc::clone(&log);
             let base = base_for_body.clone();
             async move {
-                log.lock().unwrap().push(uri.to_string());
+                log.lock_ok().push(uri.to_string());
                 let (status, body) = respond(&uri);
                 (status, body.replace("{base}", &base))
             }
@@ -582,7 +583,7 @@ mod tests {
         assert_eq!(first.as_deref(), Some(&[1u8, 2, 3][..]));
         assert_eq!(second.as_deref(), Some(&[1u8, 2, 3][..]));
         // Une liste et un logo, pas un aller-retour par affichage.
-        let requested = requested.lock().unwrap().clone();
+        let requested = requested.lock_ok().clone();
         assert_eq!(requested.len(), 2, "{requested:?}");
         assert_eq!(
             requested[0],
@@ -618,7 +619,7 @@ mod tests {
         catalog.logo_for("FR - RMC SPORT 2").await;
         catalog.logo_for("FR - RMC SPORT 1").await;
 
-        assert_eq!(requested.lock().unwrap().len(), 1);
+        assert_eq!(requested.lock_ok().len(), 1);
     }
 
     #[tokio::test]
@@ -640,6 +641,6 @@ mod tests {
         }))
         .await;
 
-        assert_eq!(requested.lock().unwrap().len(), 1);
+        assert_eq!(requested.lock_ok().len(), 1);
     }
 }

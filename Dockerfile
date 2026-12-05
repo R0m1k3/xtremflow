@@ -103,8 +103,10 @@ RUN chmod +x /app/server /app/entrypoint.sh
 
 EXPOSE 8089
 
-HEALTHCHECK --interval=30s --timeout=3s \
-    CMD curl -f http://localhost:8089/index.html || exit 1
+# Sous-commande du binaire (sans curl ni wget) : interroge /api/health, qui
+# vérifie la base, FFmpeg et le planificateur (200 = sain, 503 = dégradé).
+HEALTHCHECK --interval=30s --timeout=5s --start-period=20s \
+    CMD ["/app/server", "--healthcheck", "--port", "8089"]
 
 ENTRYPOINT ["/app/entrypoint.sh"]
 CMD ["/app/server", "--port", "8089", "--path", "/app/web"]

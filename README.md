@@ -85,11 +85,19 @@ L'image publiée est `ghcr.io/r0m1k3/xtremflow:latest`.
 | `EPG_XMLTV_URLS` | fichiers FR, CH, BE | Sources XMLTV de repli (vide : aucun appel sortant) |
 | `NVIDIA_GPU` | `false` | Transcodage NVENC |
 | `ADMIN_INITIAL_PASSWORD` | *(généré)* | Mot de passe initial du compte admin |
-| `MIN_FREE_DISK_MB` | `500` | Espace libre minimal pour démarrer une capture |
+| `MIN_FREE_DISK_MB` | `500` | Espace libre minimal pour démarrer ou reprendre une capture et à chaque reconnexion. Sous ce seuil, ou si le disque se remplit pendant l'écriture, l'enregistrement s'arrête (« Disque plein : enregistrement arrêté ») et le début déjà capturé est conservé en `.ts` |
+| `MAX_STREAMS_PER_USER` | `4` | FFmpeg de lecture simultanés (HLS, aperçus et `turbo.ts` compris) par utilisateur. Au-delà, le plus ancien est fermé pour faire place au nouveau. `0` : sans limite. Les captures des enregistrements ne comptent pas |
+| `HLS_TMP_MAX_MB` | `4096` | Taille maximale du dossier HLS temporaire (`xtremflow_streams` dans le dossier temporaire du conteneur). Au-delà, les sessions inactives depuis plus de 30 s sont fermées, les plus anciennes d'abord. `0` : sans limite |
 | `RECORDINGS_QUOTA_GB` | `0` (désactivé) | Quota du dossier d'enregistrements (les plus anciens enregistrements terminés partent en premier) |
 | `TRUSTED_PROXIES` | *(vide : aucun)* | IP ou plages CIDR (ex. `172.18.0.0/16`) des reverse proxies dont l'en-tête `X-Forwarded-For` est pris en compte, lu de droite à gauche. Vide : le serveur retient l'IP de la connexion |
 | `PROXY_ALLOW_PRIVATE_HOSTS` | *(vide)* | Noms d'hôtes ou adresses IP du réseau local, séparés par des virgules, que le serveur peut joindre malgré la protection anti-SSRF (panneau IPTV local) |
 | `CORS_ALLOW_LOCALHOST` | *(vide)* | `1` : accepte les origines `localhost` (développement du front sur un autre port). À laisser vide en production |
+
+### Santé et arrêt
+
+- `GET /api/health` (sans connexion) renvoie `{"status":"ok","db":true,"ffmpeg":true,"scheduler":true}` avec le code 200, ou `"status":"degraded"` avec le code 503 si la base, le binaire FFmpeg ou la boucle du planificateur d'enregistrements ne répond plus. Aucune autre information n'y figure.
+- Le `HEALTHCHECK` de l'image appelle `/app/server --healthcheck --port 8089`, une sous-commande du serveur qui interroge cette route sur `127.0.0.1` (ni curl ni wget requis ; code de sortie 0 si la réponse est 200). À adapter si le serveur écoute sur un autre `--port`.
+- À l'arrêt (`docker stop`, SIGTERM), le serveur clôt les enregistrements, envoie SIGTERM à tous ses FFmpeg (SIGKILL si l'un d'eux vit encore après 5 s) et attend leur fin réelle, 20 s au plus. Les fichiers compose fixent `stop_grace_period: 30s` pour lui laisser ce temps ; sans cela Docker coupe à 10 s.
 
 ### Reverse proxy et réseau local
 

@@ -75,12 +75,13 @@ pub async fn open(
         .boxed())
 }
 
-/// Coupe FFmpeg quand le flux qui le lit est abandonné.
-struct KillOnDrop(ManagedChild);
+/// Arrête FFmpeg quand le flux qui le lit est abandonné : SIGTERM, puis
+/// SIGKILL s'il vit encore (voir `ManagedChild`).
+struct TerminateOnDrop(ManagedChild);
 
-impl Drop for KillOnDrop {
+impl Drop for TerminateOnDrop {
     fn drop(&mut self) {
-        self.0.kill();
+        self.0.terminate();
     }
 }
 
@@ -129,7 +130,7 @@ fn open_ffmpeg(url: &str, ffmpeg: &str, log: LogSink) -> Result<ByteStream, Stri
             }
         });
     }
-    let guard = KillOnDrop(ManagedChild::spawn(child));
+    let guard = TerminateOnDrop(ManagedChild::spawn(child));
     Ok(tokio_util::io::ReaderStream::new(stdout)
         .map(move |chunk| {
             let _ = &guard;
@@ -145,6 +146,21 @@ pub enum PumpEnd {
     Stop,
     /// Coupure : il faut se reconnecter.
     Cut(String),
+    /// Le disque est plein : se reconnecter ne servirait à rien.
+    DiskFull,
+}
+
+/// Erreur d'écriture « plus de place » (ENOSPC, ou quota dépassé).
+pub fn is_disk_full(e: &std::io::Error) -> bool {
+    e.kind() == std::io::ErrorKind::StorageFull
+        || matches!(e.raw_os_error(), Some(28)) // ENOSPC
+        || matches!(e.raw_os_error(), Some(122)) // EDQUOT
+}
+
+/// Même diagnostic d'après la sortie texte de FFmpeg.
+pub fn text_says_disk_full(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    lower.contains("no space left on device") || lower.contains("enospc")
 }
 
 /// Recopie [stream] dans [out] jusqu'à [stop], une coupure ou un silence de
@@ -173,6 +189,9 @@ where
             Ok(Some(Err(e))) => return PumpEnd::Cut(e),
             Ok(Some(Ok(chunk))) => {
                 if let Err(e) = out.write_all(&chunk).await {
+                    if is_disk_full(&e) {
+                        return PumpEnd::DiskFull;
+                    }
                     return PumpEnd::Cut(format!("écriture impossible : {e}"));
                 }
                 *bytes += chunk.len() as u64;
@@ -230,6 +249,53 @@ mod tests {
         .await;
         assert_eq!(end, PumpEnd::Cut("lecture interrompue".into()));
         assert_eq!(bytes, 3);
+    }
+
+    /// Écrivain dont le disque est plein.
+    struct FullDisk;
+
+    impl AsyncWrite for FullDisk {
+        fn poll_write(
+            self: std::pin::Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+            _: &[u8],
+        ) -> std::task::Poll<std::io::Result<usize>> {
+            std::task::Poll::Ready(Err(std::io::Error::from_raw_os_error(28)))
+        }
+        fn poll_flush(
+            self: std::pin::Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+        fn poll_shutdown(
+            self: std::pin::Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+    }
+
+    #[tokio::test]
+    async fn disque_plein_n_est_pas_une_coupure() {
+        let stream = futures::stream::iter(chunks(&[b"abc"]));
+        let mut out = FullDisk;
+        let mut bytes = 0;
+        let stop = std::future::pending::<()>();
+        tokio::pin!(stop);
+        let end = pump(stream, &mut out, STALL_TIMEOUT, &mut bytes, &mut stop).await;
+        assert_eq!(end, PumpEnd::DiskFull);
+        assert_eq!(bytes, 0);
+    }
+
+    #[test]
+    fn reconnait_le_disque_plein() {
+        assert!(is_disk_full(&std::io::Error::from_raw_os_error(28)));
+        assert!(!is_disk_full(&std::io::Error::from_raw_os_error(13)));
+        assert!(text_says_disk_full(
+            "av_interleaved_write_frame(): No space left on device"
+        ));
+        assert!(!text_says_disk_full("Connection reset by peer"));
     }
 
     #[tokio::test]

@@ -1083,6 +1083,7 @@ fn parse(xml: &str, retention: Duration, horizon: Duration) -> Result<XmltvIndex
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::util::LockExt;
     use axum::Router;
     use axum::http::{StatusCode, Uri};
     use chrono::Timelike;
@@ -1612,7 +1613,7 @@ mod tests {
             tokio::spawn(async move {
                 loop {
                     tokio::time::sleep(Duration::from_millis(10)).await;
-                    let mut b = beat.lock().unwrap();
+                    let mut b = beat.lock_ok();
                     let gap = b.0.elapsed();
                     b.1 = b.1.max(gap);
                     b.0 = Instant::now();
@@ -1621,7 +1622,7 @@ mod tests {
         };
         svc.ensure_fresh().await;
         heartbeat.abort();
-        let (last, mut worst) = *beat.lock().unwrap();
+        let (last, mut worst) = *beat.lock_ok();
         // Le dernier blocage n'est suivi d'aucun battement : le compter aussi.
         worst = worst.max(last.elapsed());
 
@@ -1805,7 +1806,7 @@ mod tests {
         let svc = Svc::with_logger(
             XmltvConfig::new(vec![url]),
             reqwest::Client::new(),
-            Arc::new(move |line: &str| sink.lock().unwrap().push(line.to_string())),
+            Arc::new(move |line: &str| sink.lock_ok().push(line.to_string())),
         );
         (svc, lines)
     }
@@ -1821,7 +1822,7 @@ mod tests {
         .await;
         let (svc, lines) = capturing(format!("{base}{PANEL_QUERY}"));
         svc.ensure_fresh().await;
-        let lines = lines.lock().unwrap().clone();
+        let lines = lines.lock_ok().clone();
         let xmltv: Vec<_> = lines
             .iter()
             .filter(|l| l.starts_with("[XmltvEpg]"))
@@ -1850,7 +1851,7 @@ mod tests {
         };
         let (svc, lines) = capturing(format!("http://127.0.0.1:{port}{PANEL_QUERY}"));
         svc.ensure_fresh().await;
-        let lines = lines.lock().unwrap().clone();
+        let lines = lines.lock_ok().clone();
         let failure = lines
             .iter()
             .find(|l| l.contains("échec"))

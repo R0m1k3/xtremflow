@@ -2,11 +2,12 @@
 //! streaming → fichiers statiques, à l'identique de l'ancien serveur.
 
 use crate::api::{
-    account, admin, auto_rules, logo, player_log, recordings, static_files, xtream_api,
+    account, admin, auto_rules, health, logo, player_log, recordings, static_files, xtream_api,
 };
 use crate::dart_time::now_local_iso;
 use crate::http::{self, Req, Resp, client_ip, extract_token, is_miss, mounted, socket_ip};
 use crate::state::SharedState;
+use crate::util::LockExt;
 use crate::util::log_redactor::redact_url;
 use axum::extract::{ConnectInfo, Request, State};
 use axum::http::Method;
@@ -36,7 +37,7 @@ impl RateLimiter {
             interval.tick().await;
             loop {
                 interval.tick().await;
-                h.lock().unwrap().retain(|_, times| {
+                h.lock_ok().retain(|_, times| {
                     times.retain(|t| t.elapsed() < Duration::from_secs(120));
                     !times.is_empty()
                 });
@@ -47,7 +48,7 @@ impl RateLimiter {
 
     /// Enregistre une requête ; `false` si la limite est atteinte.
     pub fn allow(&self, ip: &str) -> bool {
-        let mut history = self.history.lock().unwrap();
+        let mut history = self.history.lock_ok();
         let times = history.entry(ip.to_string()).or_default();
         while times
             .front()
@@ -97,18 +98,45 @@ pub async fn handle(state: &SharedState, req: Req) -> Resp {
         format!("/{}?{}", req.path, req.query)
     };
     let method = req.method.clone();
+    let log_path = req.path.clone();
 
     let mut resp = security_chain(state, req).await;
     add_security_headers(&mut resp);
 
-    println!(
-        "{} {} {method} {} ({}ms)",
-        now_local_iso(),
-        resp.status().as_u16(),
-        redact_url(&log_target),
-        started.elapsed().as_millis()
-    );
+    // Un segment HLS ou un logo servi sans erreur n'apporte rien au
+    // diagnostic et noyait le journal (un segment toutes les 2 à 4 s par
+    // spectateur) : seuls les échecs sont écrits.
+    let status = resp.status().as_u16();
+    if status >= 400 || !is_routine_asset(&method, &log_path) {
+        println!(
+            "{} {status} {method} {} ({}ms)",
+            now_local_iso(),
+            redact_url(&log_target),
+            started.elapsed().as_millis()
+        );
+    }
     resp
+}
+
+/// Requête de routine qui ne se journalise qu'en cas d'erreur : logo ou
+/// segment HLS (`.ts` d'une session `<id>/<qualité>/seg.ts`, hors flux
+/// continus `<id>.ts` et `turbo.ts`, dont l'ouverture est utile à lire).
+fn is_routine_asset(method: &Method, path: &str) -> bool {
+    if *method != Method::GET {
+        return false;
+    }
+    if path == "api/logo" {
+        return true;
+    }
+    let rest = ["api/live/", "api/vod/", "api/recordings/stream/"]
+        .iter()
+        .find_map(|prefix| path.strip_prefix(prefix));
+    let Some(rest) = rest else { return false };
+    let parts: Vec<&str> = rest.split('/').filter(|p| !p.is_empty()).collect();
+    parts.len() >= 2
+        && parts.last().is_some_and(|f| {
+            (f.ends_with(".ts") && *f != "turbo.ts") || f.ends_with(".m4s") || f.ends_with(".aac")
+        })
 }
 
 fn add_security_headers(resp: &mut Resp) {
@@ -275,6 +303,10 @@ macro_rules! authed {
 async fn api_router(state: &SharedState, req: &Req) -> Resp {
     let path = req.path.as_str();
 
+    // Sonde de santé : sans session (Docker, supervision).
+    if path == "api/health" && req.is_get() {
+        return health::handle(state).await;
+    }
     if let Some(rest) = mounted(path, "api/auth") {
         // Protection brute force : 10 tentatives de login/min/IP, et 300 ms
         // de pénalité par échec.
@@ -697,5 +729,23 @@ mod tests {
         // La limite s'applique à la lecture du corps, avant toute route.
         let body = axum::body::Body::from(vec![b'a'; MAX_BODY + 1]);
         assert!(axum::body::to_bytes(body, MAX_BODY).await.is_err());
+    }
+
+    #[test]
+    fn segments_et_logos_reussis_ne_sont_pas_journalises() {
+        let get = Method::GET;
+        assert!(is_routine_asset(&get, "api/logo"));
+        assert!(is_routine_asset(&get, "api/live/12/high/seg_004.ts"));
+        assert!(is_routine_asset(&get, "api/vod/9/source/segment_001.ts"));
+        assert!(is_routine_asset(
+            &get,
+            "api/recordings/stream/abc/t0/seg_1.ts"
+        ));
+        // Flux continus, playlists et le reste : journalisés.
+        assert!(!is_routine_asset(&get, "api/live/12.ts"));
+        assert!(!is_routine_asset(&get, "api/live/12/turbo.ts"));
+        assert!(!is_routine_asset(&get, "api/live/12/high/playlist.m3u8"));
+        assert!(!is_routine_asset(&get, "api/auth/login"));
+        assert!(!is_routine_asset(&Method::POST, "api/logo"));
     }
 }

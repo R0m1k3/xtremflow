@@ -22,6 +22,7 @@ use crate::services::nba_artwork;
 use crate::services::nba_schedule;
 use crate::services::nba_teams::{self, Team, normalize};
 use crate::services::recording_scheduler::{RecordingScheduler, recordings_dir_path};
+use crate::util::LockExt;
 use chrono::{DateTime, Duration, Utc};
 use serde_json::Value;
 use std::collections::HashMap;
@@ -566,7 +567,7 @@ impl NbaAutoRecorder {
     }
 
     pub fn start(self: &Arc<Self>) {
-        let mut timers = self.timers.lock().unwrap();
+        let mut timers = self.timers.lock_ok();
         let this = self.clone();
         timers.push(tokio::spawn(async move {
             // Laisser démarrer le serveur et les index EPG.
@@ -724,7 +725,7 @@ impl NbaAutoRecorder {
     /// Dernier diagnostic de la règle : source, diffusions trouvées,
     /// chaînes reliées ou absentes de la playlist.
     pub fn diagnostic(&self, rule_id: &str) -> Option<Value> {
-        self.diagnostics.lock().unwrap().get(rule_id).cloned()
+        self.diagnostics.lock_ok().get(rule_id).cloned()
     }
 
     /// Diffusions à rapprocher des matchs : guide beIN d'abord (toutes les
@@ -801,7 +802,7 @@ impl NbaAutoRecorder {
         );
         let playlist = self.playlist_for(rule);
         if games.is_empty() {
-            self.diagnostics.lock().unwrap().insert(
+            self.diagnostics.lock_ok().insert(
                 rule.id.clone(),
                 serde_json::json!({"games_in_calendar": 0, "at": utc_iso(now)}),
             );
@@ -946,10 +947,7 @@ impl NbaAutoRecorder {
             m.insert("has_playlist".into(), playlist.is_some().into());
             m.insert("at".into(), utc_iso(now).into());
         }
-        self.diagnostics
-            .lock()
-            .unwrap()
-            .insert(rule.id.clone(), diag);
+        self.diagnostics.lock_ok().insert(rule.id.clone(), diag);
     }
 }
 
