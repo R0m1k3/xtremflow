@@ -1,28 +1,46 @@
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
-/// Manages the list of favorite channel IDs
+import '../../../core/services/playlist_scope.dart';
+
+/// Chaînes favorites de l'IPTV active ([PlaylistScope]).
 class FavoritesNotifier extends StateNotifier<List<String>> {
   FavoritesNotifier() : super([]) {
+    _unsubscribe = onPlaylistChange(_loadFavorites);
     _loadFavorites();
   }
 
-  static const String _key = 'xtremflow_favorites';
+  static const String storageKey = 'xtremflow_favorites';
+
+  late final void Function() _unsubscribe;
+
+  String get _key => PlaylistScope.key(storageKey, PlaylistScope.current.value);
 
   Future<void> _loadFavorites() async {
+    final playlist = PlaylistScope.current.value;
     final prefs = await SharedPreferences.getInstance();
-    final favorites = prefs.getStringList(_key) ?? [];
-    state = favorites;
+    await PlaylistScope.adoptLegacy(prefs, storageKey, playlist);
+    // L'IPTV a changé pendant la lecture : l'autre chargement fait foi.
+    if (!mounted || playlist != PlaylistScope.current.value) return;
+    state = prefs.getStringList(_key) ?? [];
   }
 
   Future<void> toggleFavorite(String streamId) async {
-    final prefs = await SharedPreferences.getInstance();
+    final key = _key;
     if (state.contains(streamId)) {
       state = state.where((id) => id != streamId).toList();
     } else {
       state = [...state, streamId];
     }
-    await prefs.setStringList(_key, state);
+    final saved = state;
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setStringList(key, saved);
+  }
+
+  @override
+  void dispose() {
+    _unsubscribe();
+    super.dispose();
   }
 
   bool isFavorite(String streamId) {

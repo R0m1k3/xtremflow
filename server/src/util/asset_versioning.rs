@@ -80,6 +80,32 @@ pub fn build_versioned_entry_points(web_path: &str) -> HashMap<String, String> {
     rewritten
 }
 
+/// Empreinte attendue dans `?v=` pour chaque asset réellement référencé avec
+/// une version par les points d'entrée réécrits (`main.dart.js`,
+/// `flutter_bootstrap.js` servi réécrit, lecteur). Seul un asset de cette
+/// table, demandé avec SON empreinte, peut être servi en cache immuable : une
+/// URL qui change avec le contenu ne peut pas rester périmée.
+pub fn build_asset_fingerprints(
+    web_path: &str,
+    versioned: &HashMap<String, String>,
+) -> HashMap<String, String> {
+    let base = Path::new(web_path);
+    let mut fingerprints = HashMap::new();
+    for name in ["main.dart.js", "xf-player-core.js", "xf-player.css"] {
+        if let Ok(bytes) = std::fs::read(base.join(name)) {
+            fingerprints.insert(name.to_string(), content_version(&bytes));
+        }
+    }
+    // Servi réécrit : l'empreinte est celle du contenu réécrit.
+    if let Some(bootstrap) = versioned.get("flutter_bootstrap.js") {
+        fingerprints.insert(
+            "flutter_bootstrap.js".to_string(),
+            content_version(bootstrap.as_bytes()),
+        );
+    }
+    fingerprints
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

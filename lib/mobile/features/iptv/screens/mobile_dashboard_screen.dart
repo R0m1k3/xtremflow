@@ -3,6 +3,8 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../../../core/api/authed_http.dart';
 import '../../../../core/models/playlist_config.dart';
+import '../../../../core/navigation/search_requests.dart';
+import '../../../../core/widgets/lazy_indexed_stack.dart';
 import '../../../widgets/mobile_scaffold.dart';
 import '../../../theme/mobile_theme.dart';
 import '../../../../features/iptv/widgets/recordings_tab.dart';
@@ -25,6 +27,12 @@ class _MobileDashboardScreenState extends ConsumerState<MobileDashboardScreen> {
   int _currentIndex = 0;
 
   @override
+  void initState() {
+    super.initState();
+    activeTab.value = _currentIndex;
+  }
+
+  @override
   Widget build(BuildContext context) {
     // Toutes les requêtes /api/* de ce tableau de bord visent cette IPTV.
     AuthedHttp.usePlaylist(widget.playlist.id, json: widget.playlist.toJson());
@@ -36,18 +44,19 @@ class _MobileDashboardScreenState extends ConsumerState<MobileDashboardScreen> {
           setState(() {
             _currentIndex = index;
           });
+          activeTab.value = index;
         },
-        // IndexedStack conserve l'état des onglets (position de scroll,
-        // catalogues chargés) : l'ancien switch reconstruisait tout à chaque
-        // changement d'onglet. Même approche que le dashboard desktop.
-        child: IndexedStack(
+        // Un onglet n'est construit qu'à sa première ouverture, puis gardé en
+        // vie (position de scroll, catalogues chargés). Même approche que le
+        // dashboard desktop.
+        child: LazyIndexedStack(
           index: _currentIndex,
-          children: [
-            MobileLiveTVTab(playlist: widget.playlist),
-            MobileMoviesTab(playlist: widget.playlist),
-            MobileSeriesTab(playlist: widget.playlist),
-            RecordingsTab(playlist: widget.playlist),
-            const MobileSettingsTab(),
+          builders: [
+            (_) => MobileLiveTVTab(playlist: widget.playlist),
+            (_) => MobileMoviesTab(playlist: widget.playlist),
+            (_) => MobileSeriesTab(playlist: widget.playlist),
+            (_) => RecordingsTab(playlist: widget.playlist),
+            (_) => const MobileSettingsTab(),
           ],
         ),
       ),

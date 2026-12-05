@@ -75,6 +75,27 @@ class GroupLabel {
     return GroupLabel(name: raw.trim());
   }
 
+  /// Groups tagged France first, then the others; each side keeps the
+  /// provider's order. With 900+ groups, the French ones would otherwise sit
+  /// far down the list.
+  static List<String> franceFirst(Iterable<String> groups) {
+    final france = <String>[];
+    final others = <String>[];
+    for (final g in groups) {
+      (isFrance(g) ? france : others).add(g);
+    }
+    return [...france, ...others];
+  }
+
+  /// `FR| Sport`, `FR - Drame`, or a name that starts with the word France
+  /// (`FRANCE SÉRIES`, the series groups of some providers).
+  static bool isFrance(String raw) =>
+      GroupLabel.parse(raw).country == 'France' ||
+      _franceWord.hasMatch(raw);
+
+  static final RegExp _franceWord =
+      RegExp(r'^\s*FRANCE\b', caseSensitive: false);
+
   /// `France · 48 chaînes`, `France`, `48 chaînes` or empty.
   String meta({int? channelCount}) {
     final parts = [

@@ -13,4 +13,5 @@ pub mod recording_decision;
 pub mod recording_scheduler;
 pub mod stream_capture;
 pub mod upstream_slots;
+pub mod user_streams;
 pub mod xmltv;

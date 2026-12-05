@@ -11,6 +11,7 @@ use crate::services::recording_decision::{
     decide_recording_action, ffmpeg_retry_delay,
 };
 use crate::services::stream_capture;
+use crate::util::LockExt;
 use crate::util::b64;
 use crate::util::log_redactor::redact_url;
 use chrono::Utc;
@@ -22,7 +23,7 @@ use std::io::Write;
 use std::panic::AssertUnwindSafe;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
 use tokio::io::AsyncWriteExt;
@@ -83,7 +84,7 @@ impl RecordingLog {
     }
 
     fn add(&self, data: &[u8]) {
-        let mut guard = self.file.lock().unwrap();
+        let mut guard = self.file.lock_ok();
         if let Some(file) = guard.as_mut()
             && file.write_all(data).is_err()
         {
@@ -97,7 +98,7 @@ impl RecordingLog {
     }
 
     fn close(&self) {
-        if let Some(mut file) = self.file.lock().unwrap().take() {
+        if let Some(mut file) = self.file.lock_ok().take() {
             let _ = file.flush();
         }
     }
@@ -108,6 +109,8 @@ struct ActiveState {
     consecutive_failures: u32,
     /// Dernière cause de coupure, pour le motif d'un échec sans données.
     last_cut: Option<String>,
+    /// Disque plein constaté : la capture s'arrête, sans reconnexion.
+    disk_full: bool,
 }
 
 /// Pourquoi une capture s'arrête.
@@ -161,6 +164,10 @@ pub struct RecordingScheduler {
     /// Instant du passage précédent (`None` avant le premier) : un trou
     /// révèle un serveur arrêté ou bloqué.
     last_tick: Mutex<Option<chrono::DateTime<Utc>>>,
+    /// Dernier réveil de la boucle (secondes Unix, 0 = jamais) : sonde de
+    /// santé. Distinct de `last_tick`, qui ne bouge pas quand un passage
+    /// est sauté parce que le précédent dure encore.
+    heartbeat: AtomicI64,
     /// Enregistrements laissés en attente faute de créneau, avec les titres
     /// des captures qui les occupaient.
     waiting: Mutex<HashMap<String, Vec<String>>>,
@@ -185,30 +192,42 @@ impl RecordingScheduler {
             recordings_quota_gb: env_int("RECORDINGS_QUOTA_GB", 0),
             season_pass_max_per_scan: env_int("SEASON_PASS_MAX_PER_SCAN", 10),
             last_tick: Mutex::new(None),
+            heartbeat: AtomicI64::new(0),
             waiting: Mutex::new(HashMap::new()),
             finalizing: Mutex::new(HashSet::new()),
+        }
+    }
+
+    /// Temps écoulé depuis le dernier réveil de la boucle, `None` avant le
+    /// premier.
+    pub fn heartbeat_age(&self) -> Option<Duration> {
+        match self.heartbeat.load(Ordering::Relaxed) {
+            0 => None,
+            at => Some(Duration::from_secs(
+                (Utc::now().timestamp() - at).max(0) as u64
+            )),
         }
     }
 
     /// Un enregistrement est-il en cours de capture (ou de clôture) ?
     /// Capture arrêtée, conversion en MKV pas encore finie.
     pub fn is_finalizing(&self, id: &str) -> bool {
-        self.finalizing.lock().unwrap().contains(id)
+        self.finalizing.lock_ok().contains(id)
     }
 
     pub fn is_capturing(&self, id: &str) -> bool {
-        self.active.lock().unwrap().contains_key(id) || self.finalizing.lock().unwrap().contains(id)
+        self.active.lock_ok().contains_key(id) || self.finalizing.lock_ok().contains(id)
     }
 
     /// Coupures consécutives de l'enregistrement actif [id] (`None` si inactif).
     pub fn retry_count_of(&self, id: &str) -> Option<u32> {
-        let active = self.active.lock().unwrap().get(id).cloned()?;
-        let failures = active.state.lock().unwrap().consecutive_failures;
+        let active = self.active.lock_ok().get(id).cloned()?;
+        let failures = active.state.lock_ok().consecutive_failures;
         Some(failures)
     }
 
     fn get_active(&self, id: &str) -> Option<Arc<ActiveRecording>> {
-        self.active.lock().unwrap().get(id).cloned()
+        self.active.lock_ok().get(id).cloned()
     }
 
     pub fn start(self: &Arc<Self>) {
@@ -217,7 +236,7 @@ impl RecordingScheduler {
             self.max_concurrent
         );
         println!("{}", crate::services::commercial_detection::status_line());
-        let mut timers = self.timers.lock().unwrap();
+        let mut timers = self.timers.lock_ok();
 
         // Toutes les 10 secondes (démarrage quasi immédiat), premier passage tout de suite.
         let this = self.clone();
@@ -225,6 +244,8 @@ impl RecordingScheduler {
             let mut interval = tokio::time::interval(Duration::from_secs(10));
             loop {
                 interval.tick().await;
+                this.heartbeat
+                    .store(Utc::now().timestamp(), Ordering::Relaxed);
                 this.check_and_run_recordings().await;
             }
         }));
@@ -264,10 +285,10 @@ impl RecordingScheduler {
     /// « recording » : au redémarrage, la reprise d'orphelins complète le
     /// même `.ts` si la fenêtre est encore ouverte, ou le clôture sinon.
     pub async fn shutdown(self: &Arc<Self>) {
-        for timer in self.timers.lock().unwrap().drain(..) {
+        for timer in self.timers.lock_ok().drain(..) {
             timer.abort();
         }
-        let ids: Vec<String> = self.active.lock().unwrap().keys().cloned().collect();
+        let ids: Vec<String> = self.active.lock_ok().keys().cloned().collect();
         let closings: Vec<JoinHandle<()>> = ids
             .iter()
             .filter_map(|id| self.stop_active_recording(id, StopReason::Shutdown))
@@ -298,7 +319,7 @@ impl RecordingScheduler {
     async fn run_tick(self: &Arc<Self>) {
         // Toujours comparer en UTC pour éviter les problèmes de fuseau horaire.
         let now = Utc::now();
-        let previous_tick = self.last_tick.lock().unwrap().replace(now);
+        let previous_tick = self.last_tick.lock_ok().replace(now);
         if let Some(previous) = previous_tick
             && now - previous > chrono::Duration::minutes(2)
         {
@@ -310,8 +331,7 @@ impl RecordingScheduler {
         }
 
         // Arrêter les enregistrements actifs dont l'heure de fin est passée.
-        let actives: Vec<Arc<ActiveRecording>> =
-            self.active.lock().unwrap().values().cloned().collect();
+        let actives: Vec<Arc<ActiveRecording>> = self.active.lock_ok().values().cloned().collect();
         for active in actives {
             if now > active.recording.end_utc() {
                 println!(
@@ -334,7 +354,7 @@ impl RecordingScheduler {
             if recording.status != "scheduled" {
                 continue;
             }
-            let active_count = self.active.lock().unwrap().len();
+            let active_count = self.active.lock_ok().len();
             match decide_recording_action(
                 now,
                 recording.start_utc(),
@@ -343,7 +363,7 @@ impl RecordingScheduler {
                 self.max_concurrent,
             ) {
                 RecordingAction::Start => {
-                    self.waiting.lock().unwrap().remove(&recording.id);
+                    self.waiting.lock_ok().remove(&recording.id);
                     println!(
                         "[RecordingScheduler] *** DÉMARRAGE DE L'ENREGISTREMENT : {} ***",
                         recording.title
@@ -355,22 +375,18 @@ impl RecordingScheduler {
                     // statut "scheduled" et on réessaiera au prochain tick.
                     let busy: Vec<String> = self
                         .active
-                        .lock()
-                        .unwrap()
+                        .lock_ok()
                         .values()
                         .map(|a| a.recording.title.clone())
                         .collect();
-                    self.waiting
-                        .lock()
-                        .unwrap()
-                        .insert(recording.id.clone(), busy);
+                    self.waiting.lock_ok().insert(recording.id.clone(), busy);
                     println!(
                         "[RecordingScheduler] Capacité max atteinte ({active_count}/{}), \"{}\" en attente.",
                         self.max_concurrent, recording.title
                     );
                 }
                 RecordingAction::Fail => {
-                    let waited_for = self.waiting.lock().unwrap().remove(&recording.id);
+                    let waited_for = self.waiting.lock_ok().remove(&recording.id);
                     let reason = missed_reason(
                         decide_miss_cause(recording.start_utc(), previous_tick, waited_for),
                         now,
@@ -410,7 +426,7 @@ impl RecordingScheduler {
             file_has_data(current.file_path.as_deref()),
         ) {
             OrphanAction::Resume => {
-                if self.active.lock().unwrap().len() >= self.max_concurrent {
+                if self.active.lock_ok().len() >= self.max_concurrent {
                     return; // pas de slot libre : prochain tick
                 }
                 println!(
@@ -425,7 +441,7 @@ impl RecordingScheduler {
                     current.title
                 );
                 // La conversion en MKV prend du temps : hors du passage.
-                self.finalizing.lock().unwrap().insert(current.id.clone());
+                self.finalizing.lock_ok().insert(current.id.clone());
                 let this = self.clone();
                 tokio::spawn(async move {
                     let path = current.file_path.clone().unwrap_or_default();
@@ -438,7 +454,7 @@ impl RecordingScheduler {
                     }
                     this.finalize_capture(&current, &path, log.as_ref(), None)
                         .await;
-                    this.finalizing.lock().unwrap().remove(&current.id);
+                    this.finalizing.lock_ok().remove(&current.id);
                 });
             }
             OrphanAction::Finish => {
@@ -557,11 +573,18 @@ impl RecordingScheduler {
         };
 
         // Prochains programmes de la chaîne (`limit` = nombre de programmes).
-        let url = format!(
-            "{}/player_api.php?username={}&password={}&action=get_simple_data_table&stream_id={channel_id}&type=epg&limit=48",
-            playlist.server_url, playlist.username, playlist.password
-        );
-        let request = self.http.get(&url).send();
+        let Some(url) = crate::models::PlaylistConfig::from(playlist.clone()).api_url(
+            "player_api.php",
+            &[
+                ("action", "get_simple_data_table"),
+                ("stream_id", channel_id.as_str()),
+                ("type", "epg"),
+                ("limit", "48"),
+            ],
+        ) else {
+            return Ok(());
+        };
+        let request = self.http.get(url).send();
         let response = tokio::time::timeout(Duration::from_secs(60), request)
             .await
             .map_err(|_| "TimeoutException after 0:01:00.000000".to_string())?
@@ -670,7 +693,7 @@ impl RecordingScheduler {
                 Some(&format!("Erreur au lancement: {e}")),
                 false,
             );
-            if let Some(active) = self.active.lock().unwrap().remove(&id)
+            if let Some(active) = self.active.lock_ok().remove(&id)
                 && let Some(log) = &active.log
             {
                 log.close();
@@ -755,6 +778,7 @@ impl RecordingScheduler {
             state: Mutex::new(ActiveState {
                 consecutive_failures: 0,
                 last_cut: None,
+                disk_full: false,
             }),
             stop_reason: Mutex::new(None),
             stop: Notify::new(),
@@ -776,8 +800,7 @@ impl RecordingScheduler {
         }
 
         self.active
-            .lock()
-            .unwrap()
+            .lock_ok()
             .insert(active.recording.id.clone(), active.clone());
         // Chemin du fichier en base : la capture en cours est lisible.
         self.db.update_recording_status(
@@ -788,7 +811,7 @@ impl RecordingScheduler {
             false,
         );
         let task = tokio::spawn(self.clone().run_capture(active.clone()));
-        *active.task.lock().unwrap() = Some(task);
+        *active.task.lock_ok() = Some(task);
         Ok(())
     }
 
@@ -798,7 +821,7 @@ impl RecordingScheduler {
         let end = active.recording.end_utc();
         let url = if active.recording.stream_url.starts_with('/') {
             // Le proxy local gère le quota de connexions du fournisseur.
-            format!("http://127.0.0.1:8089{}", active.recording.stream_url)
+            crate::util::internal_url(&active.recording.stream_url)
         } else {
             active.recording.stream_url.clone()
         };
@@ -817,7 +840,7 @@ impl RecordingScheduler {
         let mut out = match file {
             Ok(f) => tokio::io::BufWriter::with_capacity(256 * 1024, f),
             Err(e) => {
-                active.state.lock().unwrap().last_cut =
+                active.state.lock_ok().last_cut =
                     Some(format!("fichier de capture impossible à créer : {e}"));
                 self.end_capture(&active).await;
                 return;
@@ -825,7 +848,21 @@ impl RecordingScheduler {
         };
 
         loop {
-            if active.stop_reason.lock().unwrap().is_some() || Utc::now() >= end {
+            if active.stop_reason.lock_ok().is_some() || Utc::now() >= end {
+                break;
+            }
+            // Avant de (re)connecter : un volume presque plein ferait mourir
+            // la capture à mi-flux, reconnexion après reconnexion.
+            if let Some(free) = free_disk_bytes(Path::new(&active.capture_path))
+                && free < self.min_free_disk_mb.max(0) as u64 * 1024 * 1024
+            {
+                active.log(&format!(
+                    "[{}] Espace disque insuffisant ({} Mo libres, minimum {} Mo)",
+                    now_display(),
+                    free / (1024 * 1024),
+                    self.min_free_disk_mb
+                ));
+                active.state.lock_ok().disk_full = true;
                 break;
             }
             let stop = stop_signal(&active, end);
@@ -839,7 +876,7 @@ impl RecordingScheduler {
             };
             let cut = match opened {
                 Ok(stream) => {
-                    if active.state.lock().unwrap().consecutive_failures > 0 {
+                    if active.state.lock_ok().consecutive_failures > 0 {
                         active.log(&format!("[{}] Connexion au flux rétablie", now_display()));
                     }
                     match stream_capture::pump(
@@ -852,6 +889,14 @@ impl RecordingScheduler {
                     .await
                     {
                         stream_capture::PumpEnd::Stop => break,
+                        stream_capture::PumpEnd::DiskFull => {
+                            active.log(&format!(
+                                "[{}] Écriture impossible : plus d'espace sur le disque",
+                                now_display()
+                            ));
+                            active.state.lock_ok().disk_full = true;
+                            break;
+                        }
                         stream_capture::PumpEnd::Cut(reason) => reason,
                     }
                 }
@@ -861,7 +906,7 @@ impl RecordingScheduler {
 
             let lasted = launched.elapsed();
             let failures = {
-                let mut state = active.state.lock().unwrap();
+                let mut state = active.state.lock_ok();
                 // Une connexion restée saine repart du délai minimal.
                 if lasted > Duration::from_secs(120) && bytes > 0 {
                     state.consecutive_failures = 0;
@@ -898,14 +943,14 @@ impl RecordingScheduler {
         let id = active.recording.id.clone();
         // Marqué « en clôture » AVANT de quitter la liste des actifs : le
         // planificateur le prendrait sinon pour un orphelin.
-        self.finalizing.lock().unwrap().insert(id.clone());
+        self.finalizing.lock_ok().insert(id.clone());
         {
-            let mut map = self.active.lock().unwrap();
+            let mut map = self.active.lock_ok();
             if map.get(&id).is_some_and(|a| Arc::ptr_eq(a, active)) {
                 map.remove(&id);
             }
         }
-        let reason = *active.stop_reason.lock().unwrap();
+        let reason = *active.stop_reason.lock_ok();
         if reason == Some(StopReason::Shutdown) {
             active.log(&format!(
                 "\n[{}] Arrêt du serveur : la capture reprendra au redémarrage si la fenêtre est encore ouverte",
@@ -914,7 +959,7 @@ impl RecordingScheduler {
             if let Some(log) = &active.log {
                 log.close();
             }
-            self.finalizing.lock().unwrap().remove(&id);
+            self.finalizing.lock_ok().remove(&id);
             return;
         }
         if reason == Some(StopReason::Discard) {
@@ -922,10 +967,29 @@ impl RecordingScheduler {
                 log.close();
             }
             delete_quietly(&active.capture_path);
-            self.finalizing.lock().unwrap().remove(&id);
+            self.finalizing.lock_ok().remove(&id);
             return;
         }
-        let last_cut = active.state.lock().unwrap().last_cut.clone();
+        if active.state.lock_ok().disk_full {
+            // Pas de conversion : elle a besoin d'autant de place que la
+            // capture. Le `.ts` partiel reste lisible.
+            active.log(&format!("\n[{}] Échec : {DISK_FULL}", now_display()));
+            if let Some(log) = &active.log {
+                log.close();
+            }
+            println!(
+                "[RecordingScheduler] {}: {DISK_FULL}",
+                active.recording.title
+            );
+            if !file_has_data(Some(&active.capture_path)) {
+                delete_quietly(&active.capture_path);
+            }
+            self.db
+                .update_recording_status(&id, "failed", None, Some(DISK_FULL), false);
+            self.finalizing.lock_ok().remove(&id);
+            return;
+        }
+        let last_cut = active.state.lock_ok().last_cut.clone();
         self.finalize_capture(
             &active.recording,
             &active.capture_path,
@@ -933,7 +997,7 @@ impl RecordingScheduler {
             last_cut,
         )
         .await;
-        self.finalizing.lock().unwrap().remove(&id);
+        self.finalizing.lock_ok().remove(&id);
     }
 
     /// Clôture d'une capture `.ts` : conversion en MKV, statut, vignettes.
@@ -1016,23 +1080,24 @@ impl RecordingScheduler {
         }
     }
 
-    /// Rattrapage des captures restées en `.ts` parce que l'ancienne
-    /// conversion abandonnait sur un paquet audio abîmé : nouvel essai, un
-    /// seul par enregistrement (un second échec change le motif affiché).
+    /// Rattrapage des captures restées en `.ts` à cause d'une conversion
+    /// d'une version précédente (paquet audio abîmé, paquet vidéo sans
+    /// horodatage) : nouvel essai, un seul par enregistrement (un nouvel
+    /// échec change le motif affiché).
     async fn retry_failed_conversions(&self) {
         for recording in self.db.get_finished_recordings_oldest_first() {
             let Some(ts) = recording.file_path.clone() else {
                 continue;
             };
             if recording.status != "completed"
-                || recording.error_reason.as_deref() != Some(LEGACY_CONVERSION_FAILED)
+                || !is_retryable_failure(recording.error_reason.as_deref())
                 || !is_capture(&ts)
                 || !file_has_data(Some(&ts))
                 || self.is_capturing(&recording.id)
             {
                 continue;
             }
-            self.finalizing.lock().unwrap().insert(recording.id.clone());
+            self.finalizing.lock_ok().insert(recording.id.clone());
             println!(
                 "[RecordingScheduler] Nouvel essai de conversion en MKV : {}",
                 recording.title
@@ -1069,7 +1134,7 @@ impl RecordingScheduler {
                     ),
                 }
             }
-            self.finalizing.lock().unwrap().remove(&recording.id);
+            self.finalizing.lock_ok().remove(&recording.id);
         }
     }
 
@@ -1096,7 +1161,7 @@ impl RecordingScheduler {
     fn stop_active_recording(&self, id: &str, reason: StopReason) -> Option<JoinHandle<()>> {
         let active = self.get_active(id)?;
         {
-            let mut current = active.stop_reason.lock().unwrap();
+            let mut current = active.stop_reason.lock_ok();
             if current.is_none() {
                 *current = Some(reason);
                 active.log(&format!(
@@ -1112,7 +1177,7 @@ impl RecordingScheduler {
             }
         }
         active.stop.notify_one();
-        active.task.lock().unwrap().take()
+        active.task.lock_ok().take()
     }
 
     /// Fichiers d'un enregistrement : principal, capture `.ts` ou MKV
@@ -1331,12 +1396,32 @@ async fn stop_signal(active: &ActiveRecording, end: chrono::DateTime<Utc>) {
     }
 }
 
-/// Motif laissé par les versions dont la conversion abandonnait au premier
-/// paquet audio abîmé : ces captures méritent un nouvel essai.
-const LEGACY_CONVERSION_FAILED: &str =
-    "Conversion en MKV impossible : fichier conservé en .ts (lisible tel quel)";
+/// Motifs laissés par les versions précédentes, dont la conversion
+/// abandonnait au premier paquet audio abîmé, puis au premier paquet vidéo
+/// sans horodatage : ces captures méritent un nouvel essai.
+const LEGACY_CONVERSION_FAILED: [&str; 2] = [
+    "Conversion en MKV impossible : fichier conservé en .ts (lisible tel quel)",
+    "Conversion en MKV impossible, même en réencodant l'audio : fichier conservé en .ts",
+];
+/// Motif en base d'une capture arrêtée par un disque plein.
+const DISK_FULL: &str = "Disque plein : enregistrement arrêté";
+const CONVERSION_DISK_FULL: &str =
+    "Disque plein : conversion en MKV impossible, capture conservée en .ts";
 const CONVERSION_FAILED: &str =
-    "Conversion en MKV impossible, même en réencodant l'audio : fichier conservé en .ts";
+    "Conversion en MKV impossible : capture conservée en .ts, lisible telle quelle";
+
+fn is_retryable_failure(reason: Option<&str>) -> bool {
+    reason.is_some_and(|r| LEGACY_CONVERSION_FAILED.contains(&r))
+}
+
+/// Filtre FFmpeg qui donne un horodatage aux paquets qui n'en ont pas
+/// (celui du paquet précédent plus sa durée). Le MKV refuse un tel paquet
+/// (« Can't write packet with unknown timestamp ») et FFmpeg abandonne
+/// alors toute la conversion (code 234) : fréquent en HEVC aux reprises du
+/// flux. Sans effet sur les paquets déjà horodatés.
+const FILL_MISSING_TIMESTAMPS: &str = "setts=\
+pts='if(eq(PTS,NOPTS),if(eq(PREV_OUTPTS,NOPTS),0,PREV_OUTPTS+if(DURATION,DURATION,1)),PTS)':\
+dts='if(eq(DTS,NOPTS),if(eq(PREV_OUTDTS,NOPTS),0,PREV_OUTDTS+if(DURATION,DURATION,1)),DTS)'";
 
 /// Conversion d'une capture terminée : chemin final, et motif si le `.ts`
 /// a dû être gardé.
@@ -1361,7 +1446,12 @@ async fn convert_capture(
             write(&format!(
                 "Conversion impossible ({e}) : capture conservée en .ts."
             ));
-            (capture_path.to_string(), Some(CONVERSION_FAILED))
+            let note = if stream_capture::text_says_disk_full(&e) {
+                CONVERSION_DISK_FULL
+            } else {
+                CONVERSION_FAILED
+            };
+            (capture_path.to_string(), Some(note))
         }
     }
 }
@@ -1383,6 +1473,8 @@ async fn remux_to_mkv(ts: &Path, mkv: &Path, log: &(dyn Fn(&str) + Sync)) -> Res
     let copied = run_remux(ts, &tmp, &["-c", "copy"], log).await;
     let result = match copied {
         Ok(()) => Ok(()),
+        // Disque plein : un second essai échouerait de la même façon.
+        Err(e) if stream_capture::text_says_disk_full(&e) => Err(e),
         Err(e) => {
             log(&format!(
                 "Copie directe impossible ({e}) : nouvel essai en réencodant l'audio…"
@@ -1427,6 +1519,7 @@ async fn run_remux(
         // flux TV ne tiennent pas dans un MKV et feraient échouer la copie.
         .args(["-map", "0:v?", "-map", "0:a?"])
         .args(codecs)
+        .args(["-bsf", FILL_MISSING_TIMESTAMPS])
         .arg("-y")
         .arg(tmp)
         .stdin(Stdio::null())
@@ -1448,6 +1541,9 @@ async fn run_remux(
     let (ts_size, mkv_size) = (size(ts), size(tmp));
     let code = output.status.code().unwrap_or(-1);
     if code != 0 {
+        if stream_capture::text_says_disk_full(&stderr) {
+            return Err("No space left on device".to_string());
+        }
         Err(format!("code {code}"))
     } else if !conversion_complete(ts_size, mkv_size) {
         Err(format!(
@@ -1585,10 +1681,145 @@ mod tests {
     }
 
     #[test]
+    fn seuls_les_anciens_motifs_sont_retentes() {
+        for legacy in LEGACY_CONVERSION_FAILED {
+            assert!(is_retryable_failure(Some(legacy)));
+        }
+        assert!(!is_retryable_failure(Some(CONVERSION_FAILED)));
+        assert!(!is_retryable_failure(None));
+    }
+
+    /// Retire l'horodatage (PTS/DTS) d'un paquet vidéo sur [every] dans un
+    /// `.ts`, dont les trois premiers : les octets restent, en bourrage.
+    fn strip_video_timestamps(ts: &mut [u8], every: usize) {
+        let mut n = 0;
+        for p in ts.chunks_mut(188) {
+            let pid = ((p[1] as usize & 0x1f) << 8) | p[2] as usize;
+            if pid != 256 || p[1] & 0x40 == 0 || p[3] & 0x10 == 0 {
+                continue;
+            }
+            let off = if p[3] & 0x20 != 0 {
+                5 + p[4] as usize
+            } else {
+                4
+            };
+            if p.get(off..off + 3) != Some(&[0, 0, 1][..]) {
+                continue;
+            }
+            n += 1;
+            if n <= 3 || n % every == 0 {
+                p[off + 7] &= 0x3f;
+            }
+        }
+    }
+
+    /// Paquets vidéo sans horodatage (reprise d'un flux HEVC) : la conversion
+    /// abandonnait (code 234), elle doit maintenant aboutir. Ignoré sans FFmpeg
+    /// ni libx264 (le MPEG-2 ne convient pas : FFmpeg y recalcule les horodatages).
+    #[tokio::test]
+    async fn conversion_malgre_des_paquets_sans_horodatage() {
+        let ffmpeg = resolve_ffmpeg_path();
+        let dir = std::env::temp_dir().join(format!("xf_nopts_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let ts = dir.join("capture.ts");
+        let made = std::process::Command::new(&ffmpeg)
+            .args([
+                "-v",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc2=size=320x180:rate=25",
+            ])
+            .args(["-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000"])
+            .args(["-t", "8", "-c:v", "libx264", "-bf", "2", "-c:a", "aac"])
+            .args([
+                "-f",
+                "mpegts",
+                "-streamid",
+                "0:256",
+                "-streamid",
+                "1:257",
+                "-y",
+            ])
+            .arg(&ts)
+            .status();
+        if !made.is_ok_and(|s| s.success()) {
+            eprintln!("FFmpeg ou libx264 absent : test ignoré");
+            std::fs::remove_dir_all(&dir).ok();
+            return;
+        }
+        let mut bytes = std::fs::read(&ts).unwrap();
+        strip_video_timestamps(&mut bytes, 11);
+        std::fs::write(&ts, bytes).unwrap();
+        let mkv = dir.join("capture.mkv");
+        let result = remux_to_mkv(&ts, &mkv, &|line: &str| eprintln!("{line}")).await;
+        assert_eq!(result, Ok(()));
+        assert!(mkv.exists() && !ts.exists());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
     fn conversion_complete_ou_tronquee() {
         assert!(conversion_complete(1000, 955));
         assert!(!conversion_complete(1000, 500));
         assert!(!conversion_complete(1000, 0));
+    }
+
+    /// Volume sous le seuil : la capture s'arrête avec un motif clair, sans
+    /// boucle de reconnexion, et garde ce qui a été écrit.
+    #[tokio::test]
+    async fn disque_plein_arrete_l_enregistrement() {
+        let dir = std::env::temp_dir().join(format!("xf-full-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = Arc::new(AppDatabase::open(dir.join("t.db").to_str().unwrap()).unwrap());
+        let now = Utc::now();
+        let user = db.create_user("u", "x", false).unwrap();
+        let rec = db
+            .create_recording(
+                &user.id,
+                "1",
+                "/api/live/1.ts",
+                "Essai",
+                now,
+                now + chrono::Duration::hours(1),
+            )
+            .unwrap();
+        let mut scheduler = RecordingScheduler::new(db.clone(), reqwest::Client::new());
+        // Seuil impossible à satisfaire.
+        scheduler.min_free_disk_mb = i64::MAX / (1024 * 1024);
+        let scheduler = Arc::new(scheduler);
+        let capture = dir.join("essai.ts");
+        std::fs::write(&capture, b"debut").unwrap();
+        let active = Arc::new(ActiveRecording {
+            capture_path: capture.to_string_lossy().into_owned(),
+            log: None,
+            state: Mutex::new(ActiveState {
+                consecutive_failures: 0,
+                last_cut: None,
+                disk_full: false,
+            }),
+            stop_reason: Mutex::new(None),
+            stop: Notify::new(),
+            task: Mutex::new(None),
+            recording: rec.clone(),
+        });
+        scheduler
+            .active
+            .lock_ok()
+            .insert(rec.id.clone(), active.clone());
+        tokio::time::timeout(
+            Duration::from_secs(10),
+            scheduler.clone().run_capture(active.clone()),
+        )
+        .await
+        .expect("pas de reconnexion en boucle");
+        let stored = db.get_recording_by_id(&rec.id).unwrap();
+        assert_eq!(stored.status, "failed");
+        assert_eq!(stored.error_reason.as_deref(), Some(DISK_FULL));
+        assert!(capture.exists(), "le début de la capture est conservé");
+        assert!(!scheduler.is_capturing(&rec.id));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

@@ -1,12 +1,17 @@
+import 'package:flutter/foundation.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+
+import '../../../core/services/playlist_scope.dart';
+
 import 'package:shared_preferences/shared_preferences.dart';
+
 import 'dart:convert';
 
 /// Watch history state - tracks which content has been watched
 class WatchHistory {
   /// Set of watched movie IDs
   final Set<String> watchedMovies;
-  
+
   /// Set of watched episode IDs (format: seriesId_seasonNum_episodeNum)
   final Set<String> watchedEpisodes;
 
@@ -29,8 +34,9 @@ class WatchHistory {
   bool isMovieWatched(String movieId) => watchedMovies.contains(movieId);
 
   /// Check if an episode has been watched
-  bool isEpisodeWatched(String episodeId) => watchedEpisodes.contains(episodeId);
-  
+  bool isEpisodeWatched(String episodeId) =>
+      watchedEpisodes.contains(episodeId);
+
   /// Generate episode key
   static String episodeKey(String seriesId, int seasonNum, int episodeNum) {
     return '${seriesId}_${seasonNum}_$episodeNum';
@@ -39,61 +45,64 @@ class WatchHistory {
 
 /// Watch history notifier with persistence
 class WatchHistoryNotifier extends StateNotifier<WatchHistory> {
-  static const String _moviesKey = 'watch_history_movies';
-  static const String _episodesKey = 'watch_history_episodes';
-  
+  static const String moviesKey = 'watch_history_movies';
+  static const String episodesKey = 'watch_history_episodes';
+
   SharedPreferences? _prefs;
-  bool _initialized = false;
+  late final void Function() _unsubscribe;
 
   WatchHistoryNotifier() : super(const WatchHistory()) {
+    _unsubscribe = onPlaylistChange(_loadHistory);
     _loadHistory();
   }
 
+  /// « Vu » de l'IPTV active ([PlaylistScope]).
+  String _key(String base) =>
+      PlaylistScope.key(base, PlaylistScope.current.value);
+
   Future<void> _loadHistory() async {
-    if (_initialized) return;
-    
+    final playlist = PlaylistScope.current.value;
     try {
-      _prefs = await SharedPreferences.getInstance();
-      
-      final moviesJson = _prefs?.getString(_moviesKey);
-      final episodesJson = _prefs?.getString(_episodesKey);
-      
-      final movies = moviesJson != null
-          ? Set<String>.from(jsonDecode(moviesJson) as List)
-          : <String>{};
-      
-      final episodes = episodesJson != null
-          ? Set<String>.from(jsonDecode(episodesJson) as List)
-          : <String>{};
-      
+      final prefs = _prefs ??= await SharedPreferences.getInstance();
+      await PlaylistScope.adoptLegacy(prefs, moviesKey, playlist);
+      await PlaylistScope.adoptLegacy(prefs, episodesKey, playlist);
+      if (!mounted || playlist != PlaylistScope.current.value) return;
+
+      Set<String> read(String base) {
+        final raw = prefs.getString(_key(base));
+        return raw == null
+            ? <String>{}
+            : Set<String>.from(jsonDecode(raw) as List);
+      }
+
       state = WatchHistory(
-        watchedMovies: movies,
-        watchedEpisodes: episodes,
+        watchedMovies: read(moviesKey),
+        watchedEpisodes: read(episodesKey),
       );
-      
-      _initialized = true;
-      print('Watch history loaded: ${movies.length} movies, ${episodes.length} episodes');
     } catch (e) {
-      print('Error loading watch history: $e');
+      debugPrint('Historique « vu » illisible : $e');
     }
   }
 
-  Future<void> _saveMovies() async {
+  Future<void> _save(String base, Set<String> values) async {
+    final key = _key(base);
+    final encoded = jsonEncode(values.toList());
     try {
       _prefs ??= await SharedPreferences.getInstance();
-      await _prefs?.setString(_moviesKey, jsonEncode(state.watchedMovies.toList()));
+      await _prefs?.setString(key, encoded);
     } catch (e) {
-      print('Error saving movie watch history: $e');
+      debugPrint('Historique « vu » non enregistré : $e');
     }
   }
 
-  Future<void> _saveEpisodes() async {
-    try {
-      _prefs ??= await SharedPreferences.getInstance();
-      await _prefs?.setString(_episodesKey, jsonEncode(state.watchedEpisodes.toList()));
-    } catch (e) {
-      print('Error saving episode watch history: $e');
-    }
+  Future<void> _saveMovies() => _save(moviesKey, state.watchedMovies);
+
+  Future<void> _saveEpisodes() => _save(episodesKey, state.watchedEpisodes);
+
+  @override
+  void dispose() {
+    _unsubscribe();
+    super.dispose();
   }
 
   /// Mark a movie as watched
@@ -153,5 +162,5 @@ class WatchHistoryNotifier extends StateNotifier<WatchHistory> {
 /// Provider for watch history
 final watchHistoryProvider =
     StateNotifierProvider<WatchHistoryNotifier, WatchHistory>((ref) {
-  return WatchHistoryNotifier();
-});
+      return WatchHistoryNotifier();
+    });

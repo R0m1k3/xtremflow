@@ -12,10 +12,46 @@ use regex::Regex;
 use rusqlite::types::ValueRef;
 use rusqlite::{Connection, OptionalExtension, Row, params};
 use serde_json::{Map, Value};
+use std::collections::HashMap;
 use std::sync::{LazyLock, Mutex};
+use std::time::{Duration as StdDuration, Instant};
+
+/// Durée de vie d'une entrée du cache de sessions.
+///
+/// POURQUOI courte : filet de sécurité si une écriture échappait à
+/// l'invalidation explicite (toutes celles de ce fichier la font).
+const AUTH_CACHE_TTL: StdDuration = StdDuration::from_secs(60);
+/// Plafond d'entrées : un jeton par session ouverte, bien au-dessus d'un
+/// usage personnel ; au-delà on purge puis, au pire, on vide.
+const AUTH_CACHE_MAX: usize = 1024;
+
+/// Session et utilisateur résolus pour un jeton.
+#[derive(Clone)]
+pub struct AuthEntry {
+    pub session: Session,
+    pub user: Option<User>,
+}
+
+struct CachedAuth {
+    entry: AuthEntry,
+    cached_at: Instant,
+}
+
+#[derive(Default)]
+struct AuthCache {
+    map: HashMap<String, CachedAuth>,
+    /// Incrémentée à chaque invalidation. POURQUOI : une requête qui a lu la
+    /// session en base AVANT sa suppression ne doit pas la remettre en cache
+    /// APRÈS l'invalidation ; elle n'insère que si le compteur n'a pas bougé.
+    epoch: u64,
+}
 
 pub struct AppDatabase {
     conn: Mutex<Connection>,
+    /// Cache jeton -> session + utilisateur : évite deux requêtes SQLite
+    /// (sous le verrou unique de la connexion) à chaque requête
+    /// authentifiée, dont chaque segment HLS.
+    auth_cache: Mutex<AuthCache>,
 }
 
 type DbResult<T> = Result<T, rusqlite::Error>;
@@ -190,6 +226,7 @@ impl AppDatabase {
         )?;
         let db = Self {
             conn: Mutex::new(conn),
+            auth_cache: Mutex::new(AuthCache::default()),
         };
         db.create_tables()?;
         db.run_migrations()?;
@@ -198,8 +235,82 @@ impl AppDatabase {
         Ok(db)
     }
 
+    /// Requête triviale : la base répond-elle ? (sonde de santé)
+    pub fn ping(&self) -> bool {
+        self.lock()
+            .query_row("SELECT 1", [], |row| row.get::<_, i64>(0))
+            .is_ok_and(|v| v == 1)
+    }
+
     fn lock(&self) -> std::sync::MutexGuard<'_, Connection> {
         self.conn.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn auth_cache(&self) -> std::sync::MutexGuard<'_, AuthCache> {
+        self.auth_cache.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Oublie une session du cache (après l'écriture en base).
+    fn forget_token(&self, token: &str) {
+        let mut cache = self.auth_cache();
+        cache.epoch += 1;
+        cache.map.remove(token);
+    }
+
+    /// Oublie les entrées d'un compte (sauf le jeton `keep`).
+    fn forget_user_sessions(&self, user_id: &str, keep: Option<&str>) {
+        let mut cache = self.auth_cache();
+        cache.epoch += 1;
+        cache
+            .map
+            .retain(|token, c| c.entry.session.user_id != user_id || Some(token.as_str()) == keep);
+    }
+
+    /// Session valide et utilisateur pour [token], via le cache mémoire.
+    ///
+    /// Une session expirée n'est jamais servie depuis le cache, et toute
+    /// suppression de session / d'utilisateur / changement de droits vide
+    /// l'entrée concernée immédiatement.
+    pub fn authenticate_token(&self, token: &str) -> Option<AuthEntry> {
+        let epoch = {
+            let mut cache = self.auth_cache();
+            match cache.map.get(token) {
+                Some(c)
+                    if c.cached_at.elapsed() < AUTH_CACHE_TTL && !c.entry.session.is_expired() =>
+                {
+                    return Some(c.entry.clone());
+                }
+                Some(_) => {
+                    cache.map.remove(token);
+                }
+                None => {}
+            }
+            cache.epoch
+        };
+        let session = self.find_session_by_token(token)?;
+        let user = self.find_user_by_id(&session.user_id);
+        let entry = AuthEntry { session, user };
+        let mut cache = self.auth_cache();
+        if cache.epoch != epoch {
+            // Une invalidation a eu lieu pendant la lecture : on ne cache pas.
+            return Some(entry);
+        }
+        if cache.map.len() >= AUTH_CACHE_MAX {
+            cache
+                .map
+                .retain(|_, c| c.cached_at.elapsed() < AUTH_CACHE_TTL);
+            if cache.map.len() >= AUTH_CACHE_MAX {
+                cache.map.clear();
+            }
+        }
+        cache.map.insert(
+            token.to_string(),
+            CachedAuth {
+                entry: entry.clone(),
+                cached_at: Instant::now(),
+            },
+        );
+        Some(entry)
     }
 
     fn create_tables(&self) -> DbResult<()> {
@@ -498,6 +609,7 @@ impl AppDatabase {
             "UPDATE users SET password_hash = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?",
             params![hash, user_id],
         );
+        self.forget_user_sessions(user_id, None);
     }
 
     /// Crée un utilisateur ; [password_hash] est déjà calculé par l'appelant.
@@ -530,17 +642,30 @@ impl AppDatabase {
             .unwrap_or_default()
     }
 
+    pub fn count_admins(&self) -> i64 {
+        self.lock()
+            .query_row("SELECT COUNT(*) FROM users WHERE is_admin = 1", [], |r| {
+                r.get(0)
+            })
+            .unwrap_or(0)
+    }
+
     pub fn update_user_admin_status(&self, user_id: &str, is_admin: bool) -> DbResult<()> {
-        self.lock().execute(
+        let result = self.lock().execute(
             "UPDATE users SET is_admin = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?",
             params![is_admin as i64, user_id],
-        )?;
+        );
+        self.forget_user_sessions(user_id, None);
+        result?;
         Ok(())
     }
 
     pub fn delete_user(&self, user_id: &str) -> DbResult<()> {
-        self.lock()
-            .execute("DELETE FROM users WHERE id = ?", [user_id])?;
+        let result = self
+            .lock()
+            .execute("DELETE FROM users WHERE id = ?", [user_id]);
+        self.forget_user_sessions(user_id, None);
+        result?;
         Ok(())
     }
 
@@ -590,6 +715,17 @@ impl AppDatabase {
         let _ = self
             .lock()
             .execute("DELETE FROM sessions WHERE token = ?", [token]);
+        self.forget_token(token);
+    }
+
+    /// Ferme les sessions d'un compte (changement de mot de passe), sauf
+    /// `keep` : celle de la personne qui fait le changement.
+    pub fn delete_sessions_for_user(&self, user_id: &str, keep: Option<&str>) {
+        let _ = self.lock().execute(
+            "DELETE FROM sessions WHERE user_id = ? AND token != ?",
+            params![user_id, keep.unwrap_or("")],
+        );
+        self.forget_user_sessions(user_id, keep);
     }
 
     pub fn clean_expired_sessions(&self) {
@@ -597,6 +733,11 @@ impl AppDatabase {
             "DELETE FROM sessions WHERE expires_at < ?",
             [now_local_iso()],
         );
+        let mut cache = self.auth_cache();
+        cache.epoch += 1;
+        cache
+            .map
+            .retain(|_, c| c.cached_at.elapsed() < AUTH_CACHE_TTL && !c.entry.session.is_expired());
     }
 
     // ==================== Playlists ====================
@@ -1186,6 +1327,77 @@ mod tests {
         // ON DELETE CASCADE actif : la session disparaît avec l'utilisateur.
         db.delete_user(&user.id).unwrap();
         assert!(db.find_session_by_token(&session.token).is_none());
+    }
+
+    #[test]
+    fn cache_de_sessions_invalide_tout_de_suite() {
+        let (db, _path) = temp_db();
+        let hash = password::hash("password1").unwrap();
+        let bob = db.create_user("bob", &hash, false).unwrap();
+        let carl = db.create_user("carl", &hash, false).unwrap();
+
+        // Déconnexion : le jeton meurt aussitôt, malgré l'entrée en cache.
+        let s = db.create_session(&bob.id).unwrap();
+        assert!(db.authenticate_token(&s.token).is_some());
+        assert!(db.authenticate_token(&s.token).is_some());
+        db.delete_session(&s.token);
+        assert!(db.authenticate_token(&s.token).is_none());
+
+        // Changement de mot de passe : les autres sessions tombent, la courante reste.
+        let (a, b) = (
+            db.create_session(&bob.id).unwrap(),
+            db.create_session(&bob.id).unwrap(),
+        );
+        assert!(db.authenticate_token(&a.token).is_some());
+        assert!(db.authenticate_token(&b.token).is_some());
+        db.delete_sessions_for_user(&bob.id, Some(&b.token));
+        assert!(db.authenticate_token(&a.token).is_none());
+        assert!(db.authenticate_token(&b.token).is_some());
+
+        // Droits admin : visibles immédiatement.
+        assert!(
+            !db.authenticate_token(&b.token)
+                .unwrap()
+                .user
+                .unwrap()
+                .is_admin
+        );
+        db.update_user_admin_status(&bob.id, true).unwrap();
+        assert!(
+            db.authenticate_token(&b.token)
+                .unwrap()
+                .user
+                .unwrap()
+                .is_admin
+        );
+
+        // Suppression de l'utilisateur ; l'autre compte n'est pas touché.
+        let c = db.create_session(&carl.id).unwrap();
+        assert!(db.authenticate_token(&c.token).is_some());
+        db.delete_user(&bob.id).unwrap();
+        assert!(db.authenticate_token(&b.token).is_none());
+        assert!(db.authenticate_token(&c.token).is_some());
+
+        // Expiration : une session échue n'est pas servie par le cache.
+        let e = db.create_session(&carl.id).unwrap();
+        assert!(db.authenticate_token(&e.token).is_some());
+        let past = (chrono::Utc::now() - chrono::Duration::hours(1))
+            .format("%Y-%m-%dT%H:%M:%S%.3f")
+            .to_string();
+        db.lock()
+            .execute(
+                "UPDATE sessions SET expires_at = ? WHERE token = ?",
+                params![past, e.token],
+            )
+            .unwrap();
+        db.auth_cache()
+            .map
+            .get_mut(&e.token)
+            .unwrap()
+            .entry
+            .session
+            .expires_at = DartDateTime::parse(&past).unwrap();
+        assert!(db.authenticate_token(&e.token).is_none());
     }
 
     #[test]

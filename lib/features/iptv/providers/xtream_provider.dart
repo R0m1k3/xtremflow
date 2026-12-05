@@ -140,36 +140,11 @@ final activeXtreamServiceProvider = Provider<XtreamService>((ref) {
   return service;
 });
 
-/// Provider for live TV channels grouped by category
-final liveChannelsProvider = FutureProvider.autoDispose((ref) async {
-  final service = ref.watch(activeXtreamServiceProvider);
-  return await service.getLiveChannels();
-});
-
 /// Provider for live TV channels by playlist (family provider)
 final liveChannelsByPlaylistProvider =
     FutureProvider.family.autoDispose((ref, PlaylistConfig playlist) async {
   final service = ref.watch(xtreamServiceProvider(playlist));
   return await service.getLiveChannels();
-});
-
-/// Provider for VOD items (movies) grouped by category
-final vodItemsProvider = FutureProvider.autoDispose((ref) async {
-  final service = ref.watch(activeXtreamServiceProvider);
-  return await service.getVodItems();
-});
-
-/// Provider for series grouped by category
-final seriesProvider = FutureProvider.autoDispose((ref) async {
-  final service = ref.watch(activeXtreamServiceProvider);
-  return await service.getSeries();
-});
-
-/// Provider for EPG of a specific stream
-final epgProvider =
-    FutureProvider.family.autoDispose((ref, String streamId) async {
-  final service = ref.watch(activeXtreamServiceProvider);
-  return await service.getShortEpg(streamId);
 });
 
 /// EPG request key for family provider (combines playlist and streamId)

@@ -10,7 +10,9 @@ import 'package:pointer_interceptor/pointer_interceptor.dart';
 
 import '../providers/xtream_provider.dart';
 import '../providers/playback_positions_provider.dart';
+import '../services/xtream_service.dart';
 import '../utils/epg_now.dart';
+import '../utils/player_keys.dart';
 import '../widgets/live_widgets.dart';
 import '../widgets/player_osd.dart';
 import '../widgets/quality_selector_widget.dart';
@@ -42,7 +44,18 @@ class PlayerScreen extends ConsumerStatefulWidget {
     this.channels,
     this.startTime,
     this.duration,
+    this.onWatched,
   });
+
+  /// Appelé une fois par film ou épisode regardé jusqu'au bout, avec son
+  /// identifiant. « Vu » était coché dès le lancement, même pour dix
+  /// secondes de lecture.
+  final void Function(String streamId)? onWatched;
+
+  /// Adresse de la dernière iframe demandée. Les tests la lisent : en test,
+  /// Flutter ne crée pas les vues de plateforme, donc aucune iframe.
+  @visibleForTesting
+  static String? debugLastPlayerSrc;
 
   @override
   ConsumerState<PlayerScreen> createState() => _PlayerScreenState();
@@ -64,6 +77,32 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen> {
   String _viewId = 'iptv-player';
   bool _isMuted = false;
   bool _ignoreStatusUpdates = false;
+
+  /// Volume demandé (0..1), appliqué quand le son n'est pas coupé.
+  double _volume = 1.0;
+
+  /// Iframe en cours et son numéro : le lecteur recopie ce numéro dans
+  /// chaque message, ce qui écarte ceux d'une iframe déjà remplacée.
+  html.IFrameElement? _iframe;
+  int _generation = 0;
+
+  /// Échec définitif remonté par le lecteur (ses nouveaux essais épuisés).
+  String? _error;
+
+  /// Zap en attente : plusieurs appuis rapprochés n'ouvrent qu'un flux.
+  Timer? _zapTimer;
+
+  /// Verrou des requêtes d'arrière-plan pendant l'ouverture d'un flux.
+  Timer? _loadingLock;
+  XtreamService? _service;
+
+  /// Message bref (volume, numéro de chaîne tapé).
+  String? _toast;
+  Timer? _toastTimer;
+
+  /// Numéro de chaîne en cours de saisie (direct).
+  String _channelDigits = '';
+  Timer? _digitsTimer;
 
   /// Fin de la plage réellement navigable, en temps absolu.
   ///
@@ -128,6 +167,11 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen> {
     _messageSubscription?.cancel();
     _fullscreenSubscription?.cancel();
     _controlsTimer?.cancel();
+    _zapTimer?.cancel();
+    _toastTimer?.cancel();
+    _digitsTimer?.cancel();
+    _loadingLock?.cancel();
+    _service?.isPlaybackLoading = false;
     _keysScope.dispose();
     _listScope.dispose();
     _listCurrentFocus.dispose();
@@ -151,6 +195,27 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen> {
       ? 'rec_${widget.streamId}'
       : widget.streamId;
 
+  /// Identifiant du contenu à l'écran (la liste permet de zapper).
+  String get _currentStreamId {
+    final list = widget.channels;
+    if (list != null && _currentIndex >= 0 && _currentIndex < list.length) {
+      try {
+        final item = list[_currentIndex];
+        final id = (item.streamId ?? item.id ?? '').toString();
+        if (id.isNotEmpty) return id;
+      } catch (_) {}
+    }
+    return widget.streamId;
+  }
+
+  final Set<String> _watchedReported = {};
+
+  void _reportWatched() {
+    if (widget.streamType == StreamType.live) return;
+    final id = _currentStreamId;
+    if (_watchedReported.add(id)) widget.onWatched?.call(id);
+  }
+
   /// La position peut-elle avoir un sens (barre de progression, reprise) ?
   bool get _isSeekable => widget.streamType != StreamType.live;
 
@@ -165,8 +230,10 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen> {
     double? startTimeOverride,
     bool isChannelSwitch = false,
   }) async {
+    _zapTimer?.cancel();
     setState(() {
       _isLoading = true;
+      _error = null;
     });
 
     try {
@@ -183,11 +250,15 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen> {
       // (orientation change). La génération change à chaque appel : sans
       // elle, relancer le flux à une autre position réutiliserait la même
       // vue de plateforme et l'iframe ne serait jamais reconstruite.
+      final generation = _viewGeneration++;
+      _generation = generation;
+      _iframe = null;
       _viewId =
           'iptv-player-$currentStreamId-${_quality.value}-$_viewIdPrefix-'
-          '${_viewGeneration++}';
+          '$generation';
 
       final service = ref.read(xtreamServiceProvider(widget.playlist));
+      _service = service;
       String streamUrl = '';
 
       // Generate Stream URL based on type
@@ -225,7 +296,9 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen> {
       }
 
       // Store URL for Lite Player
-      final isMobile = MediaQuery.of(context).size.width < 600;
+      // Largeur lue sur la fenêtre : `MediaQuery.of(context)` est interdit
+      // pendant `initState`, d'où part le premier appel.
+      final isMobile = (html.window.innerWidth ?? 1024) < 600;
       final isLiveTV = widget.streamType == StreamType.live;
 
       // TURBO-START: in `source` quality, Live TV on desktop uses the direct
@@ -235,8 +308,12 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen> {
       }
 
       // STABILIZATION: Lock background requests during stream init
+      // Levé à la première image ou à l'erreur, au plus tard après 10 s.
+      // La minuterie est annulée à chaque ouverture : celle d'un zap
+      // précédent levait sinon le verrou en plein chargement du suivant.
       service.isPlaybackLoading = true;
-      Future.delayed(const Duration(seconds: 10), () {
+      _loadingLock?.cancel();
+      _loadingLock = Timer(const Duration(seconds: 10), () {
         service.isPlaybackLoading = false;
       });
 
@@ -256,7 +333,8 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen> {
       // et le re-parse de player.html à CHAQUE zap. Le serveur sert désormais
       // les .html en no-cache, la fraîcheur est garantie sans pénaliser le zap.
       var playerSrc =
-          '$playerFile?url=$encodedUrl&type=$streamTypeParam&turbo=true';
+          '$playerFile?url=$encodedUrl&type=$streamTypeParam&turbo=true'
+          '&gen=$generation&host=1';
 
       if (widget.streamType == StreamType.recording) {
         playerSrc += '&is_recording=true';
@@ -272,47 +350,70 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen> {
       }
 
       // Register View Factory (Only needed for Standard Player, but safe to do always or conditionally)
-      ui_web.platformViewRegistry.registerViewFactory(_viewId, (int viewId) {
+      PlayerScreen.debugLastPlayerSrc = playerSrc;
+      final viewType = _viewId;
+      ui_web.platformViewRegistry.registerViewFactory(viewType, (int viewId) {
         final iframe = html.IFrameElement()
-          ..id = _viewId
+          ..id = viewType
           ..src = playerSrc
           ..style.border = 'none'
           ..style.width = '100%'
           ..style.height = '100%'
           ..allow = 'autoplay; fullscreen; picture-in-picture; encrypted-media';
+        // Cible des commandes : l'iframe de la génération en cours seulement.
+        if (generation == _generation) _iframe = iframe;
         return iframe;
       });
 
       if (mounted) {
+        // `_isLoading` et `_seekReloading` restent vrais jusqu'à la première
+        // image (ou l'erreur) : l'iframe créée n'a encore rien affiché.
+        // Volume et vitesse partent à la réception de `player_ready`.
         setState(() {
           _isInitialized = true;
-          _isLoading = false;
           _isPlaying = true;
-          _seekReloading = false;
           // La nouvelle iframe repart d'une plage navigable vide, qui
           // grandira au rythme du transcodage.
           _seekableEnd = _mediaOffset;
           if (_mediaOffset > 0) _currentPosition = _mediaOffset;
         });
-
-        // Force unmute on load (after a short delay to ensure iframe is ready)
-        Future.delayed(const Duration(milliseconds: 500), () {
-          if (!mounted) return;
-          _sendMessage({'type': 'set_volume', 'value': _isMuted ? 0.0 : 1.0});
-          if (_rate != 1.0) {
-            _sendMessage({'type': 'set_rate', 'value': _rate});
-          }
-        });
       }
     } catch (e) {
-      print('[PlayerScreen] Failed to load stream: $e');
-      if (mounted) {
-        setState(() {
-          _isLoading = false;
-        });
-      }
+      debugPrint('[PlayerScreen] Failed to load stream: $e');
+      _failed('Lecture impossible');
     }
   }
+
+  /// Fin de l'ouverture du flux, réussie ou non.
+  void _openingDone() {
+    _loadingLock?.cancel();
+    _service?.isPlaybackLoading = false;
+  }
+
+  void _failed(String message) {
+    _openingDone();
+    if (!mounted) return;
+    setState(() {
+      _isLoading = false;
+      _seekReloading = false;
+      _isPlaying = false;
+      _showControls = true;
+      _error = message.isEmpty ? 'Lecture impossible' : message;
+    });
+  }
+
+  /// Rouvre le flux en cours (bouton Réessayer), à la position atteinte.
+  void _retry() {
+    _initializePlayer(
+      startTimeOverride: _isSeekable && _currentPosition > 0
+          ? _currentPosition
+          : null,
+      isChannelSwitch: true,
+    );
+    _keysScope.requestFocus();
+  }
+
+  double get _effectiveVolume => _isMuted ? 0.0 : _volume;
 
   void _setupMessageListener() {
     _messageSubscription = html.window.onMessage.listen((event) {
@@ -321,13 +422,20 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen> {
       final data = event.data;
       if (data == null) return;
 
-      final type = data['type'];
-      if (type == 'playback_position') {
-        // Un rechargement à une autre position est en cours : l'ancienne
-        // iframe continue d'émettre quelques instants, ne pas la laisser
-        // ramener la barre en arrière.
-        if (_seekReloading) return;
+      if (data is! Map) return;
+      // Message d'une iframe déjà remplacée (zap, qualité, reprise) : elle
+      // émet encore quelques instants, rien de ce qu'elle dit ne compte.
+      final gen = data['gen'];
+      if (gen != null && '$gen' != '$_generation') return;
+      if (!mounted) return;
 
+      final type = data['type'];
+      if (type == 'player_ready') {
+        _sendMessage({'type': 'set_volume', 'value': _effectiveVolume});
+        if (_rate != 1.0) _sendMessage({'type': 'set_rate', 'value': _rate});
+      } else if (type == 'playback_error') {
+        _failed('${data['message'] ?? ''}');
+      } else if (type == 'playback_position') {
         final currentTime = (data['currentTime'] as num).toDouble();
         final rawDuration = (data['duration'] as num).toDouble();
         final duration = rawDuration.isFinite ? rawDuration : 0.0;
@@ -354,6 +462,13 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen> {
           ref
               .read(playbackPositionsProvider.notifier)
               .savePosition(_positionKey, currentTime, duration);
+          if (reachedEnd(
+            position: currentTime,
+            reportedDuration: duration,
+            knownDuration: widget.duration?.inSeconds.toDouble(),
+          )) {
+            _reportWatched();
+          }
         }
       } else if (type == 'seek_out_of_range') {
         // Cible hors de la zone déjà transcodée : seul un redémarrage du
@@ -362,12 +477,23 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen> {
         if (target != null) _restartAt(target);
       } else if (type == 'playback_ended') {
         setState(() => _isPlaying = false);
+        _reportWatched();
         ref
             .read(playbackPositionsProvider.notifier)
             .clearPosition(_positionKey);
       } else if (type == 'playback_status') {
+        final playing = data['status'] == 'playing';
+        if (playing && (_isLoading || _seekReloading || _error != null)) {
+          // Première image : l'ouverture est finie.
+          _openingDone();
+          setState(() {
+            _isLoading = false;
+            _seekReloading = false;
+            _error = null;
+          });
+        }
         if (!_ignoreStatusUpdates) {
-          setState(() => _isPlaying = data['status'] == 'playing');
+          setState(() => _isPlaying = playing);
         }
       } else if (type == 'user_activity') {
         _onHover();
@@ -375,35 +501,14 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen> {
     });
   }
 
+  /// Commande au lecteur en cours. Jamais à une autre iframe : chercher
+  /// « la première qui ressemble à un lecteur » visait parfois l'ancienne
+  /// pendant un zap.
   void _sendMessage(Map<String, dynamic> message) {
     if (!_isInitialized) return;
-
-    // Try finding by ID first
-    var iframe = html.document.getElementById(_viewId) as html.IFrameElement?;
-
-    // If not found, try finding by src pattern (fallback for Shadow DOM or ID issues)
-    if (iframe == null) {
-      final iframes = html.document.getElementsByTagName('iframe');
-      for (final frame in iframes) {
-        // L'aperçu du Direct (name="xf-preview") n'est jamais la cible.
-        if (frame is html.IFrameElement &&
-            frame.name != 'xf-preview' &&
-            (frame.src?.contains('player_lite.html') == true ||
-                frame.src?.contains('player.html') == true ||
-                frame.src?.contains('player_mobile.html') == true)) {
-          iframe = frame;
-          break;
-        }
-      }
-    }
-
-    if (iframe != null) {
-      iframe.contentWindow?.postMessage(message, html.window.location.origin);
-    } else {
-      print(
-        '[PlayerScreen] Error: Could not find iframe to send message: $message',
-      );
-    }
+    final iframe =
+        _iframe ?? html.document.getElementById(_viewId) as html.IFrameElement?;
+    iframe?.contentWindow?.postMessage(message, html.window.location.origin);
   }
 
   void _onHover() {
@@ -415,6 +520,10 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen> {
   }
 
   void _togglePlayPause() {
+    if (_error != null) {
+      _retry();
+      return;
+    }
     // Optimistic update to make UI responsive immediately
     setState(() => _isPlaying = !_isPlaying);
 
@@ -483,7 +592,7 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen> {
         }
       }
     } catch (e) {
-      print('[PlayerScreen] Fullscreen error: $e');
+      debugPrint('[PlayerScreen] Fullscreen error: $e');
       _sendMessage({'type': 'request_fullscreen'});
     }
     // `fullscreenchange` arrive de façon asynchrone : relire l'état juste
@@ -493,7 +602,54 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen> {
 
   void _toggleMute() {
     setState(() => _isMuted = !_isMuted);
-    _sendMessage({'type': 'set_volume', 'value': _isMuted ? 0.0 : 1.0});
+    _sendMessage({'type': 'set_volume', 'value': _effectiveVolume});
+  }
+
+  /// Volume par dixièmes (touches ↑/↓ hors direct, touches volume).
+  void _stepVolume(int steps) {
+    final volume = steppedVolume(_isMuted ? 0.0 : _volume, steps);
+    setState(() {
+      _volume = volume == 0 ? _volume : volume;
+      _isMuted = volume == 0;
+    });
+    _sendMessage({'type': 'set_volume', 'value': _effectiveVolume});
+    _showToast(
+      volume == 0 ? 'Son coupé' : 'Volume ${(volume * 100).round()} %',
+    );
+  }
+
+  void _showToast(String text) {
+    _toastTimer?.cancel();
+    setState(() => _toast = text);
+    _toastTimer = Timer(const Duration(milliseconds: 1500), () {
+      if (mounted) setState(() => _toast = null);
+    });
+  }
+
+  /// Ouvre la chaîne choisie après un court délai : zapper vite ouvrait un
+  /// flux (et une connexion chez le fournisseur) par appui.
+  void _scheduleZap() {
+    _zapTimer?.cancel();
+    _zapTimer = Timer(const Duration(milliseconds: 300), () {
+      if (mounted) _initializePlayer(isChannelSwitch: true);
+    });
+  }
+
+  /// Chiffre tapé en direct : numéro de chaîne, validé après 1,5 s.
+  void _typeChannelDigit(int digit) {
+    final count = widget.channels?.length ?? 0;
+    if (count == 0) return;
+    _channelDigits = appendChannelDigit(_channelDigits, digit, count);
+    _digitsTimer?.cancel();
+    if (_channelDigits.isEmpty) return;
+    _showToast('Chaîne $_channelDigits');
+    _digitsTimer = Timer(const Duration(milliseconds: 1500), () {
+      final index = channelIndexForNumber(_channelDigits, count);
+      _channelDigits = '';
+      if (!mounted || index == null || index == _currentIndex) return;
+      setState(() => _currentIndex = index);
+      _initializePlayer(isChannelSwitch: true);
+    });
   }
 
   void _changeQuality(StreamQuality quality) {
@@ -518,7 +674,7 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen> {
           _currentIndex = widget.channels!.length - 1;
         }
       });
-      _initializePlayer(isChannelSwitch: true);
+      _scheduleZap();
     }
   }
 
@@ -531,7 +687,7 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen> {
           _currentIndex = 0;
         }
       });
-      _initializePlayer(isChannelSwitch: true);
+      _scheduleZap();
     }
   }
 
@@ -544,8 +700,11 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen> {
 
   /// Keyboard / TV remote controls:
   /// space-enter-K = play/pause, ←/→ = seek ±10 s (VOD) or zap (live),
-  /// Maj+←/→ ou J/L = ±60 s, ↑/↓ = zap (live), 0-9 = saut en % du contenu,
-  /// M = mute, F = plein écran, +/- = vitesse, Esc = exit player.
+  /// Maj+←/→ ou J/L = ±60 s, ↑/↓ = zap (live) ou volume (VOD),
+  /// 0-9 = saut en % du contenu (VOD) ou numéro de chaîne (live),
+  /// M = mute, F = plein écran, +/- = vitesse, Esc / Retour = exit player,
+  /// touches média : lecture, pause, stop, avance / retour rapides,
+  /// chaîne ±, volume ±.
   KeyEventResult _onKeyEvent(FocusNode node, KeyEvent event) {
     if (event is! KeyDownEvent) return KeyEventResult.ignored;
     final isLive = widget.streamType == StreamType.live;
@@ -561,9 +720,54 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen> {
       _onHover();
       return KeyEventResult.handled;
     }
-    if (key == LogicalKeyboardKey.escape) {
+    if (key == LogicalKeyboardKey.escape ||
+        key == LogicalKeyboardKey.goBack ||
+        key == LogicalKeyboardKey.browserBack ||
+        key == LogicalKeyboardKey.mediaStop) {
       Navigator.pop(context);
       return KeyEventResult.handled;
+    }
+    if (key == LogicalKeyboardKey.mediaPlay ||
+        key == LogicalKeyboardKey.mediaPause) {
+      if ((key == LogicalKeyboardKey.mediaPlay) != _isPlaying) {
+        _togglePlayPause();
+      }
+      _onHover();
+      return KeyEventResult.handled;
+    }
+    if (key == LogicalKeyboardKey.audioVolumeUp ||
+        key == LogicalKeyboardKey.audioVolumeDown) {
+      _stepVolume(key == LogicalKeyboardKey.audioVolumeUp ? 1 : -1);
+      return KeyEventResult.handled;
+    }
+    if (key == LogicalKeyboardKey.audioVolumeMute) {
+      _toggleMute();
+      _onHover();
+      return KeyEventResult.handled;
+    }
+    if (isLive &&
+        (key == LogicalKeyboardKey.channelUp ||
+            key == LogicalKeyboardKey.mediaTrackNext ||
+            key == LogicalKeyboardKey.pageUp)) {
+      _nextChannel();
+      _onHover();
+      return KeyEventResult.handled;
+    }
+    if (isLive &&
+        (key == LogicalKeyboardKey.channelDown ||
+            key == LogicalKeyboardKey.mediaTrackPrevious ||
+            key == LogicalKeyboardKey.pageDown)) {
+      _previousChannel();
+      _onHover();
+      return KeyEventResult.handled;
+    }
+    if (isLive) {
+      final digit = _digitKeys[key];
+      if (digit != null) {
+        _typeChannelDigit(digit);
+        _onHover();
+        return KeyEventResult.handled;
+      }
     }
     if (key == LogicalKeyboardKey.keyM) {
       _toggleMute();
@@ -604,11 +808,18 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen> {
       return KeyEventResult.handled;
     }
     if (!isLive) {
-      if (key == LogicalKeyboardKey.keyJ) {
+      if (key == LogicalKeyboardKey.arrowUp ||
+          key == LogicalKeyboardKey.arrowDown) {
+        _stepVolume(key == LogicalKeyboardKey.arrowUp ? 1 : -1);
+        return KeyEventResult.handled;
+      }
+      if (key == LogicalKeyboardKey.keyJ ||
+          key == LogicalKeyboardKey.mediaRewind) {
         _seekBy(-_bigStep);
         return KeyEventResult.handled;
       }
-      if (key == LogicalKeyboardKey.keyL) {
+      if (key == LogicalKeyboardKey.keyL ||
+          key == LogicalKeyboardKey.mediaFastForward) {
         _seekBy(_bigStep);
         return KeyEventResult.handled;
       }
@@ -863,30 +1074,44 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen> {
                           child: Container(color: Colors.transparent),
                         ),
 
-                        // Loading (VOD / séries / enregistrements).
-                        if (!isLiveTV && _isLoading)
-                          Center(
-                            child: Column(
-                              mainAxisSize: MainAxisSize.min,
-                              children: [
-                                const OsdSpinner(size: 32),
-                                // Un saut hors de la zone transcodée relance
-                                // l'encodeur : quelques secondes d'attente,
-                                // autant dire pourquoi.
-                                if (_seekReloading) ...[
-                                  const SizedBox(height: 16),
-                                  PlayerToast(
-                                    text:
-                                        'Reprise à '
-                                        '${formatPlayerTime(Duration(seconds: _currentPosition.toInt()))}…',
-                                  ),
-                                ],
-                              ],
+                        // Un saut hors de la zone transcodée relance
+                        // l'encodeur : quelques secondes d'attente, autant
+                        // dire pourquoi. Placé sous l'indicateur de
+                        // chargement que le lecteur affiche lui-même.
+                        if (!isLiveTV && _seekReloading && _error == null)
+                          Align(
+                            alignment: const Alignment(0, 0.4),
+                            child: PlayerToast(
+                              text:
+                                  'Reprise à '
+                                  '${formatPlayerTime(Duration(seconds: _currentPosition.toInt()))}…',
                             ),
                           ),
 
+                        // Message bref : volume, numéro de chaîne tapé.
+                        if (_toast != null)
+                          Positioned(
+                            top: bottom,
+                            left: side,
+                            right: side,
+                            child: Center(child: PlayerToast(text: _toast!)),
+                          ),
+
+                        // Échec définitif : plaque d'erreur à la place des
+                        // commandes, toujours visible.
+                        if (_error != null)
+                          Positioned(
+                            left: side,
+                            right: plateRight,
+                            bottom: bottom,
+                            child: GestureDetector(
+                              behavior: HitTestBehavior.opaque,
+                              onTap: _onHover,
+                              child: _buildErrorPlate(),
+                            ),
+                          )
                         // Bottom plate.
-                        if (_showControls)
+                        else if (_showControls)
                           Positioned(
                             left: side,
                             right: plateRight,
@@ -940,6 +1165,43 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen> {
           ],
         ),
       ),
+    );
+  }
+
+  /// Lecture impossible : ce qui s'est passé, et de quoi repartir.
+  Widget _buildErrorPlate() {
+    final hasZap =
+        widget.streamType == StreamType.live &&
+        widget.channels != null &&
+        widget.channels!.length > 1;
+    return ErrorPlate(
+      title: 'Lecture impossible',
+      detail: _error ?? '',
+      actions: [
+        OsdButton(
+          key: const ValueKey('osd-retry'),
+          icon: Icons.refresh_rounded,
+          label: 'Réessayer',
+          alwaysLabel: true,
+          autofocus: true,
+          onPressed: _retry,
+        ),
+        if (hasZap)
+          OsdButton(
+            key: const ValueKey('osd-error-next'),
+            icon: Icons.skip_next_rounded,
+            label: 'Chaîne suivante',
+            alwaysLabel: true,
+            onPressed: _nextChannel,
+          ),
+        OsdButton(
+          key: const ValueKey('osd-error-back'),
+          icon: Icons.arrow_back_rounded,
+          label: 'Retour',
+          alwaysLabel: true,
+          onPressed: () => Navigator.pop(context),
+        ),
+      ],
     );
   }
 

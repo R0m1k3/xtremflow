@@ -8,6 +8,81 @@
 - **Rattrapage** : une minute après le démarrage, une fois les nouveaux essais de conversion en MKV terminés, les enregistrements terminés sans `.edl` (antérieurs à la fonction, analyse interrompue ou en échec) sont remis en file
 - `COMMERCIAL_DETECTION=false` coupe la détection ; `COMSKIP_INI` permet de fournir ses propres réglages
 
+### 🧹 Ménage
+- **Réglages inertes retirés** : qualité du flux, taille du tampon, reconnexion automatique, cache EPG, mode de transcodage, lecture directe, horloge, ratio d'image et type de lecteur n'étaient lus par aucune partie de l'appli ni du serveur. Les écrans Réglages (ordinateur et mobile) ne gardent que ce qui agit : délai de connexion, accélération GPU, aperçu du Direct, adresse du serveur, filtres. Les anciens réglages enregistrés se lisent toujours
+- **Code mort supprimé** : écrans et services jamais appelés (horloge, EPG en surimpression, téléchargements, sous-titres, thème, cache mémoire d'images…), ainsi que les modèles Hive jamais enregistrés
+- **Dépendances allégées** : lecteurs vidéo Flutter, Hive, Lottie, génération de code (`build_runner`) et autres paquets sans usage sont retirés ; le `Dockerfile` ne lance plus `build_runner`
+- **Dépôt** : outils BMAD, scripts PowerShell du build Windows, anciens documents archivés et `Dockerfile.fast` supprimés ; `.dockerignore` complété ; `CLAUDE.md` réécrit pour ce projet
+- **PWA** : les icônes `Icon-192.png`, `Icon-512.png` et `favicon.png` étaient des JPEG renommés ; ce sont maintenant de vrais PNG. Les couleurs du manifeste suivent le fond de l'appli (`#101216`)
+- La variable `NVIDIA_GPU` (lue nulle part) disparaît de `docker-compose.yml` et du README : l'accélération GPU se règle dans Réglages
+- **Version unique** : l'appli et le serveur sont alignés sur 1.2.0
+
+### ⚡ Performance
+- **Démarrage plus léger** : Films, Séries, Enregistrements et Réglages ne chargent leurs données qu'à leur première ouverture (web et mobile) ; un onglet ouvert garde sa position, sa recherche et son état
+- **Rien ne tourne en cachette** : le suivi des enregistrements et les carrousels s'arrêtent quand leur onglet n'est pas à l'écran ou que la page du navigateur est cachée, et reprennent au retour (les enregistrements se rafraîchissent aussitôt) ; l'aperçu muet du Direct rend sa connexion quand la page est cachée
+- **Recherche fluide dans le Direct et le Guide TV** : le filtrage attend la fin de la frappe (≈ 250 ms) et n'est plus refait à chaque image, même avec 57 000 chaînes
+- **Catalogues volumineux** : plus d'écriture dans le stockage du navigateur au-delà de 2 Mo (elle échouait de toute façon) et les caches des autres IPTV ne sont plus effacés ; le cache mémoire d'une heure est conservé
+- **Moins de reconstructions** : les écrans ne se redessinent plus pour un réglage qui ne les concerne pas, et les réglages ne sont plus rechargés à chaque changement d'état de la connexion
+
+### 🧭 Écrans qui disent ce qui se passe
+- **Favoris, reprises de lecture et « vu » rangés par IPTV** : ils étaient communs à toutes les IPTV, si bien que le favori n° 1234 de l'une marquait la chaîne n° 1234 de l'autre. Les données existantes sont reprises par chaque IPTV à sa première ouverture, rien n'est perdu
+- **« Vu » coché à la fin du film ou de l'épisode** (90 % de la durée), plus dès le lancement
+- **Films et Séries** (web et mobile) : une grille vide dit pourquoi (« Aucun film ne correspond », filtre des catégories) et un chargement en échec propose **Réessayer** au lieu d'un écran noir ; le défilement ne relance plus la requête en boucle après un échec
+- **Guide TV** : changer vite de chaîne n'affiche plus le programme de la précédente sous le nom de la nouvelle ; erreur lisible avec Réessayer
+- **Récurrents** : un chargement en échec ne ressemble plus à une liste vide
+- Plus de mise à jour d'un écran déjà fermé après une réponse tardive (fiche série)
+
+### 🔌 Session et réseau
+- **Session expirée : retour à l'écran de connexion** avec le message « Session expirée, reconnectez-vous ». L'appli restait ouverte sur des écrans vides ou des « Erreur 401 »
+- **Une coupure de réseau ne déconnecte plus** : au chargement de la page, le jeton n'est effacé que si le serveur le refuse ; sinon la vérification est retentée
+- **Délai d'attente de 60 s** sur les requêtes du guide et des enregistrements : trois requêtes pendues suffisaient à éteindre le guide pour toute l'appli
+- **Recherche en échec distinguée de « aucun résultat »** dans Films et Séries (web et mobile)
+- **Enregistrements** : « arrêté », « supprimé » ou « créé » ne s'affichent plus quand le serveur a refusé ; l'écran Auto NBA ne reste plus figé après une panne de réseau
+- **Administration** : une IPTV refusée par le serveur (adresse invalide, par exemple) affiche le motif et garde la fenêtre ouverte au lieu de se fermer comme si elle était enregistrée
+- Message de connexion clair : « Identifiants incorrects », « Trop de tentatives », « Serveur injoignable »
+
+### ▶️ Lecteur plus fiable
+- **Une lecture qui échoue le dit, avec un bouton Réessayer** : l'erreur restait dans la page du lecteur, sans bouton, sous des commandes qui affichaient toujours « lecture ». Elle remonte maintenant à l'interface, qui affiche la plaque d'erreur (Réessayer, Chaîne suivante en direct, Retour)
+- **« Connexion… » jusqu'à la première image** en direct : l'indication disparaissait dès la création du lecteur, avant toute image
+- **Son coupé qui reste coupé après un zap** : volume et vitesse partent quand le lecteur se dit prêt, plus à l'aveugle après 500 ms
+- **Zapper vite n'ouvre qu'un flux** : plusieurs appuis rapprochés ouvraient une connexion par appui chez le fournisseur. Les messages d'un lecteur déjà remplacé (zap, changement de qualité, reprise) sont ignorés
+- **Lecteur bloqué après un échec de reprise** : la barre de lecture et les sauts ne répondaient plus
+- **Raccourcis** : touche Retour des télécommandes, touches média (lecture, pause, stop, avance et retour rapides, chaîne ±, volume ±), ↑/↓ pour le volume hors direct, numéro de chaîne au clavier en direct, Page préc./suiv. pour zapper
+- Plein écran de secours pris en charge par le lecteur quand le navigateur refuse celui de la page
+- **Tests** : dialogue entre l'interface et le lecteur vérifié dans un navigateur (`flutter test --platform chrome test/chrome`), messages du lecteur côté JavaScript, logique des raccourcis
+
+### 🚀 Performance du serveur
+- **Pages et catalogues plus légers à charger** : les réponses JSON de l'API (catalogues de chaînes, films et séries, guide) et les fichiers de l'application (`.js`, `.css`, `.html`, `.json`, `.svg`, `.wasm`) sont compressés en gzip quand le navigateur le demande. La compression se fait au fil de l'eau : un catalogue de plusieurs dizaines de Mo n'est jamais copié en entier en mémoire. Les flux vidéo, segments HLS, enregistrements, images et réponses de moins de 1 Ko ne sont jamais compressés
+- **Ouverture de l'application plus rapide au 2e lancement** : les fichiers dont l'adresse porte leur empreinte (`main.dart.js?v=…`, `flutter_bootstrap.js?v=…`, lecteur) sont gardés un an par le navigateur ; une mise à jour change l'empreinte, donc la nouvelle version est prise tout de suite. `index.html`, le service worker, `version.json` et `manifest.json` ne sont jamais gardés ; les autres fichiers de l'application sont revalidés à chaque visite (réponse 304 sans retéléchargement tant qu'ils n'ont pas changé)
+- **Moins de travail par requête** : la session et l'utilisateur sont gardés 60 s en mémoire au lieu d'être relus en base à chaque requête et à chaque segment HLS. Déconnexion, changement de mot de passe, suppression d'un compte, changement de droits administrateur et expiration de la session les oublient immédiatement : une session fermée est refusée tout de suite
+- **Mémoire du serveur stable dans la durée** : les caches du guide, des tables de chaînes, des logos, des sondes de fichiers, des playlists du proxy et des hôtes d'images en échec ont maintenant une taille maximale et une purge des entrées périmées
+- **Guides XMLTV plafonnés** (`XMLTV_MAX_MB`, 200 par défaut, téléchargé et décompressé) : une source trop grosse, ou une archive gzip piégée qui se gonfle en gigaoctets, est abandonnée avec une ligne dans le journal au lieu de saturer la mémoire du conteneur
+- **Table des chaînes lue plus économiquement** : le catalogue du Direct est lu avec les quatre champs utiles seulement, sans construire l'arbre JSON complet
+
+### 🛡️ Fiabilité du serveur
+- **Arrêt des FFmpeg garanti** : SIGTERM, puis SIGKILL si le processus vit encore après 5 s. Un FFmpeg bloqué sur une lecture réseau ne garde plus sa connexion chez le fournisseur
+- **Zapping sur un compte à une seule connexion** : la connexion précédente n'est rendue qu'une fois son FFmpeg réellement terminé, la suivante n'est plus refusée par le panneau
+- **Arrêt propre du serveur** : les flux directs « turbo » et les captures sont arrêtés comme les sessions HLS, et le serveur attend la fin réelle des processus (20 s au plus) avant de sortir ; plus de FFmpeg orphelin après `docker stop`. `stop_grace_period: 30s` ajouté aux fichiers compose
+- **Disque plein pendant un enregistrement** : l'enregistrement s'arrête avec le motif « Disque plein : enregistrement arrêté » au lieu de se reconnecter en boucle ; le début capturé reste en `.ts`. L'espace libre (`MIN_FREE_DISK_MB`) est aussi vérifié à chaque reconnexion, et une conversion en MKV qui manque de place le dit
+- **Plafond de lectures par utilisateur** (`MAX_STREAMS_PER_USER`, 4 par défaut) : au-delà, la lecture la plus ancienne de l'utilisateur est fermée pour faire place à la nouvelle
+- **Dossier HLS temporaire plafonné** (`HLS_TMP_MAX_MB`, 4096 par défaut) : les sessions inactives les plus anciennes sont purgées au-delà, au lieu de remplir le disque du conteneur
+- **Santé** : nouvelle route `GET /api/health` (sans connexion : base, FFmpeg, planificateur ; 200 ou 503) ; le `HEALTHCHECK` de l'image l'utilise via `server --healthcheck`, sans curl
+- **Journal plus court** : plus de ligne pour chaque segment HLS ou logo servi, ni pour chaque requête du proxy (seuls les échecs sont écrits) ; les lignes « Live Turbo », « Live HLS » et « Player » restent
+- **Un bug ne fige plus tout le serveur** : une panique dans une tâche n'empoisonne plus les verrous partagés pour toutes les suivantes
+
+### 🔒 Sécurité du serveur
+- **Adresse du serveur IPTV contrôlée** à l'ajout et à la modification d'une playlist : http(s) seulement, sans `#`, `?` ni identifiants, et jamais vers une adresse interne. Avant, un compte pouvait y mettre une adresse quelconque et se faire renvoyer par le serveur le contenu d'une URL du réseau local, ou faire lire un fichier à FFmpeg (`file:`, `concat:`). Une playlist déjà enregistrée avec une adresse refusée n'est plus appelée ; le journal l'indique
+- **Tous les appels sortants** (panneau, guide, logos, captures) passent par le contrôle des adresses résolues, redirections comprises. Un panneau hébergé sur le réseau local doit figurer dans `PROXY_ALLOW_PRIVATE_HOSTS`, y compris par son adresse IP, que le proxy d'images accepte désormais aussi
+- **Identifiants encodés dans les URL du panneau** : un mot de passe contenant `#`, `?`, `/` ou `&` cassait la lecture
+- **FFmpeg limité au réseau** (`-protocol_whitelist`) quand il lit une URL
+- **Proxy d'images en lecture seule** (GET/HEAD) : il relayait aussi les POST vers n'importe quel hôte. Une réponse sort toujours sous un type d'image et dans un bac à sable, ce qui empêche une fausse image en HTML d'exécuter un script avec la session du visiteur
+- **Captures du planificateur authentifiées par un jeton interne** : une requête venue de la machine elle-même passait sans session. Le paramètre `playlist` d'une adresse de flux fournie par le client est remplacé par l'IPTV du compte
+- **Sessions** : changer le mot de passe d'un compte ferme ses sessions ; cookie `Secure` derrière HTTPS ; le dernier administrateur ne peut plus perdre son statut ; les segments d'un enregistrement sont réservés à son propriétaire
+- **CORS** : les origines `localhost` ne sont plus admises qu'avec `CORS_ALLOW_LOCALHOST=1` (développement)
+- Corps de requête limité à 1 Mo (16 Mo lus avant toute authentification auparavant)
+- **Enregistrements sur un autre port** : le serveur s'appelait lui-même sur le port 8089 écrit en dur ; lancé avec un autre `--port`, aucun enregistrement ne démarrait
+- **Tests** : routes d'authentification, droits sur les playlists, proxy et jeton interne (`server.rs`, aucun test jusque-là)
+
 ### 🎬 Interface web « Salle obscure » (v1.1.0)
 - **Même charte que xtremobile** : palette graphite, un seul accent (le bleu du logo), rouge réservé à la progression du programme en cours ; police Figtree embarquée (400/500/600, plus aucune requête vers Google Fonts) ; cartes en verre sans flou ; élément focalisé en carte claire. Tous les libellés en français
 - **Barre latérale** repliée (88 px, icônes) qui se déplie au survol ou au focus clavier (240 px, libellés) : Rechercher, Direct, Films, Séries, Enregistrements, IPTV active, Réglages, Compte

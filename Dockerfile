@@ -40,10 +40,7 @@ RUN flutter pub get
 # Everything except what's in .dockerignore (built-in protection)
 COPY . .
 
-# 4. Code Generation
-RUN dart run build_runner build --delete-conflicting-outputs
-
-# 5. Compilation (SLOWEST STEP - INEVITABLE)
+# 4. Compilation (SLOWEST STEP - INEVITABLE)
 # This step MUST run if you modified any Dart file.
 RUN flutter build web --release --base-href="/" --no-tree-shake-icons --no-pub
 
@@ -147,8 +144,10 @@ RUN chmod +x /app/server /app/entrypoint.sh
 
 EXPOSE 8089
 
-HEALTHCHECK --interval=30s --timeout=3s \
-    CMD curl -f http://localhost:8089/index.html || exit 1
+# Sous-commande du binaire (sans curl ni wget) : interroge /api/health, qui
+# vérifie la base, FFmpeg et le planificateur (200 = sain, 503 = dégradé).
+HEALTHCHECK --interval=30s --timeout=5s --start-period=20s \
+    CMD ["/app/server", "--healthcheck", "--port", "8089"]
 
 ENTRYPOINT ["/app/entrypoint.sh"]
 CMD ["/app/server", "--port", "8089", "--path", "/app/web"]

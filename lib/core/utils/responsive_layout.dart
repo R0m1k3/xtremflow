@@ -6,23 +6,11 @@ class ResponsiveLayout {
 
   // ============ BREAKPOINTS ============
   static const double mobileBreakpoint = 600;
-  static const double tabletBreakpoint = 900;
   static const double desktopBreakpoint = 1200;
 
   /// Check if current screen is mobile size
   static bool isMobile(BuildContext context) {
     return MediaQuery.of(context).size.width < mobileBreakpoint;
-  }
-
-  /// Check if current screen is tablet size
-  static bool isTablet(BuildContext context) {
-    final width = MediaQuery.of(context).size.width;
-    return width >= mobileBreakpoint && width < desktopBreakpoint;
-  }
-
-  /// Check if current screen is desktop size
-  static bool isDesktop(BuildContext context) {
-    return MediaQuery.of(context).size.width >= desktopBreakpoint;
   }
 
   /// Get current device type
@@ -49,11 +37,6 @@ class ResponsiveLayout {
       case DeviceType.desktop:
         return desktop;
     }
-  }
-
-  /// Get grid columns based on screen size
-  static int gridColumns(BuildContext context) {
-    return value(context, mobile: 2, tablet: 3, desktop: 4);
   }
 
   /// Get content max width

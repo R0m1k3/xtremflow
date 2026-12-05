@@ -84,20 +84,29 @@ L'image publiée est `ghcr.io/r0m1k3/xtremflow:latest`.
 | `TZ` | `Europe/Paris` | Fuseau du conteneur (les enregistrements sont stockés en UTC) |
 | `MAX_CONCURRENT_RECORDINGS` | `2` | Enregistrements simultanés |
 | `EPG_XMLTV_URLS` | fichiers FR, CH, BE | Sources XMLTV de repli (vide : aucun appel sortant) |
-| `NVIDIA_GPU` | `false` | Transcodage NVENC |
 | `ADMIN_INITIAL_PASSWORD` | *(généré)* | Mot de passe initial du compte admin |
-| `MIN_FREE_DISK_MB` | `500` | Espace libre minimal pour démarrer une capture |
+| `MIN_FREE_DISK_MB` | `500` | Espace libre minimal pour démarrer ou reprendre une capture et à chaque reconnexion. Sous ce seuil, ou si le disque se remplit pendant l'écriture, l'enregistrement s'arrête (« Disque plein : enregistrement arrêté ») et le début déjà capturé est conservé en `.ts` |
+| `MAX_STREAMS_PER_USER` | `4` | FFmpeg de lecture simultanés (HLS, aperçus et `turbo.ts` compris) par utilisateur. Au-delà, le plus ancien est fermé pour faire place au nouveau. `0` : sans limite. Les captures des enregistrements ne comptent pas |
+| `HLS_TMP_MAX_MB` | `4096` | Taille maximale du dossier HLS temporaire (`xtremflow_streams` dans le dossier temporaire du conteneur). Au-delà, les sessions inactives depuis plus de 30 s sont fermées, les plus anciennes d'abord. `0` : sans limite |
+| `XMLTV_MAX_MB` | `200` | Taille maximale d'un guide XMLTV, téléchargé puis décompressé. Au-delà, la source est abandonnée (message dans le journal) sans affecter le reste du serveur |
 | `RECORDINGS_QUOTA_GB` | `0` (désactivé) | Quota du dossier d'enregistrements (les plus anciens enregistrements terminés partent en premier) |
 | `COMMERCIAL_DETECTION` | `true` | Repérage des pubs des enregistrements terminés (Comskip) ; `false` pour le couper |
 | `COMSKIP_INI` | *(réglages intégrés)* | Chemin d'un `comskip.ini` personnalisé (monté dans le conteneur) pour ajuster la détection |
 | `COMSKIP_PATH` | `/usr/local/bin/comskip` | Binaire Comskip (hors Docker, ex. `comskip.exe` sous Windows) |
 | `TRUSTED_PROXIES` | *(vide : aucun)* | IP ou plages CIDR (ex. `172.18.0.0/16`) des reverse proxies dont l'en-tête `X-Forwarded-For` est pris en compte, lu de droite à gauche. Vide : le serveur retient l'IP de la connexion |
-| `PROXY_ALLOW_PRIVATE_HOSTS` | *(vide)* | Noms d'hôtes du réseau local que le proxy `/api/xtream/` et les captures peuvent joindre malgré la protection anti-SSRF (panneau IPTV local) |
+| `PROXY_ALLOW_PRIVATE_HOSTS` | *(vide)* | Noms d'hôtes ou adresses IP du réseau local, séparés par des virgules, que le serveur peut joindre malgré la protection anti-SSRF (panneau IPTV local) |
+| `CORS_ALLOW_LOCALHOST` | *(vide)* | `1` : accepte les origines `localhost` (développement du front sur un autre port). À laisser vide en production |
+
+### Santé et arrêt
+
+- `GET /api/health` (sans connexion) renvoie `{"status":"ok","db":true,"ffmpeg":true,"scheduler":true}` avec le code 200, ou `"status":"degraded"` avec le code 503 si la base, le binaire FFmpeg ou la boucle du planificateur d'enregistrements ne répond plus. Aucune autre information n'y figure.
+- Le `HEALTHCHECK` de l'image appelle `/app/server --healthcheck --port 8089`, une sous-commande du serveur qui interroge cette route sur `127.0.0.1` (ni curl ni wget requis ; code de sortie 0 si la réponse est 200). À adapter si le serveur écoute sur un autre `--port`.
+- À l'arrêt (`docker stop`, SIGTERM), le serveur clôt les enregistrements, envoie SIGTERM à tous ses FFmpeg (SIGKILL si l'un d'eux vit encore après 5 s) et attend leur fin réelle, 20 s au plus. Les fichiers compose fixent `stop_grace_period: 30s` pour lui laisser ce temps ; sans cela Docker coupe à 10 s.
 
 ### Reverse proxy et réseau local
 
 - Derrière un reverse proxy (Nginx, Traefik, Caddy…), définissez `TRUSTED_PROXIES` avec l'IP ou le réseau Docker du proxy. Sans cela, tous les clients partagent l'IP du proxy pour la limite de requêtes (600 par minute) et la limite de tentatives de connexion (10 par minute).
-- Le proxy `/api/xtream/<url>` et les adresses de flux des enregistrements refusent toute adresse privée, loopback, link-local (métadonnées cloud), CGNAT ou réservée, y compris quand un nom de domaine y mène (contrôle au moment de la connexion). Un panneau IPTV hébergé sur le réseau local doit donc figurer dans `PROXY_ALLOW_PRIVATE_HOSTS`.
+- L'adresse du serveur IPTV d'une playlist, le proxy `/api/xtream/<url>` et les adresses de flux des enregistrements refusent toute adresse privée, loopback, link-local (métadonnées cloud), CGNAT ou réservée, y compris quand un nom de domaine y mène (contrôle au moment de la connexion). Un panneau IPTV hébergé sur le réseau local doit donc figurer dans `PROXY_ALLOW_PRIVATE_HOSTS`.
 
 ### Saut des pubs (Jellyfin)
 
@@ -129,8 +138,6 @@ XTREMFLOW_DB_PATH=./dev.db cargo run -- --port 8089 --path ../build/web
 ```
 
 `XTREMFLOW_DB_PATH` (défaut `/app/data/xtremflow.db`) et `RECORDINGS_DIR` (défaut `/app/recordings`) permettent de lancer le serveur hors conteneur. La base SQLite est compatible avec celle de l'ancien serveur Dart : schéma, migrations et formats de date sont identiques, une base existante est reprise telle quelle.
-
-Le build Windows natif est documenté dans [`BUILD.md`](BUILD.md).
 
 ## Structure du projet
 

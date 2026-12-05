@@ -4,6 +4,7 @@
 use crate::http::{self, Req, Resp};
 use crate::models::PlaylistConfig;
 use crate::state::AppState;
+use crate::util::LockExt;
 use crate::util::log_redactor::redact_url;
 use crate::util::ssrf;
 use axum::body::Body;
@@ -32,6 +33,9 @@ pub fn missing_image_response() -> Resp {
         ],
     )
 }
+
+const MAX_TRACKED_HOSTS: usize = 1000;
+const MAX_PLAYLIST_CACHE: usize = 1000;
 
 /// Mémoire courte des hôtes d'images injoignables.
 ///
@@ -64,7 +68,7 @@ impl AssetFailureCache {
 
     fn is_down_at(&self, host: &str, now: Instant) -> bool {
         let key = host.to_lowercase();
-        let mut down = self.down_until.lock().unwrap();
+        let mut down = self.down_until.lock_ok();
         let Some(until) = down.get(&key).copied() else {
             return false;
         };
@@ -73,7 +77,7 @@ impl AssetFailureCache {
         }
         // Coupure expirée : ardoise vierge pour laisser une vraie chance.
         down.remove(&key);
-        self.failures.lock().unwrap().remove(&key);
+        self.failures.lock_ok().remove(&key);
         false
     }
 
@@ -84,20 +88,25 @@ impl AssetFailureCache {
     fn record_failure_at(&self, host: &str, now: Instant) {
         let key = host.to_lowercase();
         let count = {
-            let mut failures = self.failures.lock().unwrap();
+            let mut failures = self.failures.lock_ok();
+            // L'hôte vient de l'URL demandée par le client : le nombre
+            // d'hôtes suivis est borné.
+            if failures.len() >= MAX_TRACKED_HOSTS && !failures.contains_key(&key) {
+                failures.clear();
+            }
             let count = failures.entry(key.clone()).or_insert(0);
             *count += 1;
             *count
         };
         if count >= self.threshold {
-            self.down_until.lock().unwrap().insert(key, now + self.ttl);
+            self.down_until.lock_ok().insert(key, now + self.ttl);
         }
     }
 
     pub fn record_success(&self, host: &str) {
         let key = host.to_lowercase();
-        self.failures.lock().unwrap().remove(&key);
-        self.down_until.lock().unwrap().remove(&key);
+        self.failures.lock_ok().remove(&key);
+        self.down_until.lock_ok().remove(&key);
     }
 }
 
@@ -113,12 +122,29 @@ fn is_static_asset_url(url: &reqwest::Url) -> bool {
         || path.contains("/logos/")
 }
 
-/// Hôte à ne jamais atteindre par le proxy, jugé sur l'URL seule (loopback,
-/// LAN privé, link-local/métadonnées cloud, CGNAT, IPv4 mappée…). Les NOMS
-/// d'hôtes sont jugés à la connexion, sur chaque adresse résolue, par le
-/// résolveur du client `http_guarded` (voir `util::ssrf`).
-pub fn is_forbidden_proxy_host(host: &str) -> bool {
-    ssrf::is_forbidden_host_literal(host)
+/// Type d'image sous lequel une réponse du proxy est servie : celui annoncé
+/// par l'hôte s'il s'agit d'une image matricielle, sinon celui de
+/// l'extension. Jamais de SVG (il peut porter du script) ni de HTML.
+fn image_content_type(declared: Option<&str>, path: &str) -> String {
+    let declared = declared
+        .map(|d| d.split(';').next().unwrap_or("").trim().to_lowercase())
+        .unwrap_or_default();
+    if declared.starts_with("image/") && !declared.contains("svg") {
+        return declared;
+    }
+    let path = path.to_lowercase();
+    let by_ext = [
+        (".jpg", "image/jpeg"),
+        (".jpeg", "image/jpeg"),
+        (".gif", "image/gif"),
+        (".webp", "image/webp"),
+        (".ico", "image/x-icon"),
+    ];
+    by_ext
+        .iter()
+        .find(|(ext, _)| path.ends_with(ext))
+        .map_or("image/png", |(_, mime)| mime)
+        .to_string()
 }
 
 fn host_of(url: &reqwest::Url) -> String {
@@ -178,16 +204,27 @@ impl ProxyHandler {
             .or_else(|| req.header("x-playlist-id").map(str::to_string))
             .unwrap_or_default();
         let key = format!("{}\u{0}{requested}", req.user_id.as_deref().unwrap_or(""));
-        if let Some((playlist, expiry)) = self.playlist_cache.lock().unwrap().get(&key)
+        if let Some((playlist, expiry)) = self.playlist_cache.lock_ok().get(&key)
             && Instant::now() < *expiry
         {
             return Some(playlist.clone());
         }
         let playlist = state.get_playlist(req)?;
-        self.playlist_cache.lock().unwrap().insert(
-            key,
-            (playlist.clone(), Instant::now() + Duration::from_secs(300)),
-        );
+        {
+            let mut cache = self.playlist_cache.lock_ok();
+            // Entrées expirées jamais retirées : purge au plafond.
+            if cache.len() >= MAX_PLAYLIST_CACHE {
+                let now = Instant::now();
+                cache.retain(|_, (_, expiry)| now < *expiry);
+                if cache.len() >= MAX_PLAYLIST_CACHE {
+                    cache.clear();
+                }
+            }
+            cache.insert(
+                key,
+                (playlist.clone(), Instant::now() + Duration::from_secs(300)),
+            );
+        }
         Some(playlist)
     }
 
@@ -207,6 +244,11 @@ impl ProxyHandler {
             return http::text(401, "Unauthorized");
         };
         let req = &authed;
+        // Lecture seule : l'appli n'y charge que des images. Relayer les
+        // POST en faisait un relais ouvert vers n'importe quel hôte.
+        if !req.is_get() {
+            return http::text(403, "Method not allowed");
+        }
 
         let mut api_path = api_path.to_string();
         if api_path.starts_with("http%3A") || api_path.starts_with("https%3A") {
@@ -264,7 +306,7 @@ impl ProxyHandler {
             )));
         }
         let target_host = host_of(&target);
-        if is_forbidden_proxy_host(&target_host) {
+        if ssrf::is_blocked_host_literal(&target_host) {
             println!("[Proxy] Blocked SSRF attempt to private host: {target_host}");
             return Err(ProxyError::Response(http::text(
                 403,
@@ -323,10 +365,13 @@ impl ProxyHandler {
             }
         }
 
-        println!("[Proxy] Forwarding to: {}", redact_url(target.as_str()));
-        let method = reqwest::Method::from_bytes(req.method.as_str().as_bytes())
-            .unwrap_or(reqwest::Method::GET);
-        let post_body = (req.method == axum::http::Method::POST).then(|| req.body.clone());
+        // Pas de ligne par requête : le journal d'accès la porte déjà, et
+        // une grille de chaînes en proxifie des centaines (logos).
+        let method = if req.method == axum::http::Method::HEAD {
+            reqwest::Method::HEAD
+        } else {
+            reqwest::Method::GET
+        };
 
         // Redirections suivies À LA MAIN : chaque destination est revalidée
         // (hôte privé, allowlist). Une 302 du serveur amont suffisait sinon à
@@ -336,13 +381,10 @@ impl ProxyHandler {
         let mut current = target.clone();
         let mut redirects = 0;
         let response = loop {
-            let mut builder = state
+            let builder = state
                 .http_guarded
                 .request(method.clone(), current.clone())
                 .headers(headers.clone());
-            if let Some(body) = &post_body {
-                builder = builder.body(body.clone());
-            }
             // 90 s : laisse le front (60 s) abandonner proprement le premier.
             let response = tokio::time::timeout(Duration::from_secs(90), builder.send())
                 .await
@@ -372,7 +414,7 @@ impl ProxyHandler {
                 )));
             }
             let host = host_of(&current);
-            if is_forbidden_proxy_host(&host) {
+            if ssrf::is_blocked_host_literal(&host) {
                 println!("[Proxy] Blocked SSRF redirect to private host: {host}");
                 return Err(ProxyError::Response(http::text(
                     403,
@@ -418,6 +460,25 @@ impl ProxyHandler {
                 http::set_header(&mut resp, name, &values.join(", "));
             }
         }
+        // Le contenu vient d'un hôte tiers et sort sous l'origine de l'appli :
+        // une « image » servie en text/html y exécutait son script avec la
+        // session du visiteur. Les images sortent donc toujours sous un type
+        // d'image, et rien de ce qui passe ici ne peut exécuter de script.
+        if is_static_asset {
+            let declared = upstream_headers
+                .get("content-type")
+                .and_then(|v| v.to_str().ok());
+            http::set_header(
+                &mut resp,
+                "content-type",
+                &image_content_type(declared, target.path()),
+            );
+        }
+        http::set_header(
+            &mut resp,
+            "content-security-policy",
+            "sandbox; default-src 'none'",
+        );
         Ok(resp)
     }
 }
@@ -427,28 +488,47 @@ mod tests {
     use super::*;
 
     #[test]
+    fn type_d_image_impose() {
+        assert_eq!(
+            image_content_type(Some("image/webp"), "/a.png"),
+            "image/webp"
+        );
+        assert_eq!(
+            image_content_type(Some("IMAGE/JPEG; q=1"), "/a"),
+            "image/jpeg"
+        );
+        // Jamais de HTML ni de SVG sous l'origine de l'appli.
+        assert_eq!(image_content_type(Some("text/html"), "/x.png"), "image/png");
+        assert_eq!(
+            image_content_type(Some("image/svg+xml"), "/x.jpg"),
+            "image/jpeg"
+        );
+        assert_eq!(image_content_type(None, "/logos/tf1"), "image/png");
+    }
+
+    #[test]
     fn bloque_le_loopback() {
-        assert!(is_forbidden_proxy_host("127.0.0.1"));
-        assert!(is_forbidden_proxy_host("localhost"));
-        assert!(is_forbidden_proxy_host("::1"));
-        assert!(is_forbidden_proxy_host("[::1]"));
+        assert!(ssrf::is_forbidden_host_literal("127.0.0.1"));
+        assert!(ssrf::is_forbidden_host_literal("localhost"));
+        assert!(ssrf::is_forbidden_host_literal("::1"));
+        assert!(ssrf::is_forbidden_host_literal("[::1]"));
     }
 
     #[test]
     fn bloque_les_plages_privees() {
-        assert!(is_forbidden_proxy_host("10.0.0.5"));
-        assert!(is_forbidden_proxy_host("172.16.0.1"));
-        assert!(is_forbidden_proxy_host("172.31.255.255"));
-        assert!(is_forbidden_proxy_host("192.168.1.10"));
-        assert!(is_forbidden_proxy_host("169.254.169.254"));
-        assert!(is_forbidden_proxy_host("0.0.0.0"));
+        assert!(ssrf::is_forbidden_host_literal("10.0.0.5"));
+        assert!(ssrf::is_forbidden_host_literal("172.16.0.1"));
+        assert!(ssrf::is_forbidden_host_literal("172.31.255.255"));
+        assert!(ssrf::is_forbidden_host_literal("192.168.1.10"));
+        assert!(ssrf::is_forbidden_host_literal("169.254.169.254"));
+        assert!(ssrf::is_forbidden_host_literal("0.0.0.0"));
     }
 
     #[test]
     fn autorise_les_ip_publiques_et_les_noms() {
-        assert!(!is_forbidden_proxy_host("8.8.8.8"));
-        assert!(!is_forbidden_proxy_host("172.32.0.1"));
-        assert!(!is_forbidden_proxy_host("cdn.example.com"));
+        assert!(!ssrf::is_forbidden_host_literal("8.8.8.8"));
+        assert!(!ssrf::is_forbidden_host_literal("172.32.0.1"));
+        assert!(!ssrf::is_forbidden_host_literal("cdn.example.com"));
     }
 
     #[test]

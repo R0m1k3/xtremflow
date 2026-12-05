@@ -1,4 +1,8 @@
+import 'dart:async';
+
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+
+import '../../../core/api/session_events.dart';
 import '../../../core/services/auth_api_service.dart';
 import '../../../core/models/app_user.dart';
 
@@ -39,28 +43,55 @@ class AuthState {
 class AuthNotifier extends StateNotifier<AuthState> {
   final AuthApiService _authService = AuthApiService();
 
+  StreamSubscription<void>? _expiredSubscription;
+
   AuthNotifier() : super(const AuthState()) {
     // Auto-check for existing session
     checkSession();
+    // Un 401 reçu n'importe où dans l'appli : retour à la connexion (le
+    // routeur suit l'état).
+    _expiredSubscription = SessionEvents.expired.listen((_) {
+      if (!state.isAuthenticated) return;
+      _authService.forgetSession();
+      state = const AuthState(
+        isInitialized: true,
+        errorMessage: 'Session expirée, reconnectez-vous',
+      );
+    });
+  }
+
+  @override
+  void dispose() {
+    _expiredSubscription?.cancel();
+    super.dispose();
   }
 
   /// Check if there's an existing valid session
   Future<void> checkSession() async {
     state = state.copyWith(isLoading: true);
-    
-    try {
-      final user = await _authService.getCurrentUser();
-      if (user != null) {
-        state = AuthState(
-          currentUser: user,
-          isLoading: false,
-          isInitialized: true,
-        );
-      } else {
+
+    // Serveur injoignable : trois essais avant de renoncer. Le jeton est
+    // gardé, un rechargement de la page retrouvera la session.
+    for (var attempt = 0; ; attempt++) {
+      try {
+        final user = await _authService.getCurrentUser();
+        state = user != null
+            ? AuthState(currentUser: user, isInitialized: true)
+            : const AuthState(isInitialized: true);
+        return;
+      } on SessionCheckUnavailable {
+        if (attempt >= 2) {
+          state = const AuthState(
+            isInitialized: true,
+            errorMessage: 'Serveur injoignable. Rechargez la page.',
+          );
+          return;
+        }
+        await Future<void>.delayed(const Duration(seconds: 2));
+      } catch (e) {
         state = const AuthState(isInitialized: true);
+        return;
       }
-    } catch (e) {
-      state = const AuthState(isInitialized: true);
     }
   }
 
@@ -90,7 +121,7 @@ class AuthNotifier extends StateNotifier<AuthState> {
       state = AuthState(
         isLoading: false,
         isInitialized: true,
-        errorMessage: 'Network error: $e',
+        errorMessage: 'Serveur injoignable',
       );
       return false;
     }

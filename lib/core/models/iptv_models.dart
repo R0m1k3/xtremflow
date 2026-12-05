@@ -195,23 +195,4 @@ class EpgEntry {
     }
   }
 
-  /// Calculate progress percentage for current program
-  double getProgress() {
-    try {
-      final startTime = parseDateTime(start);
-      final endTime = parseDateTime(end);
-      final now = DateTime.now();
-
-      if (startTime == null || endTime == null) return 0.0;
-      if (now.isBefore(startTime)) return 0.0;
-      if (now.isAfter(endTime)) return 1.0;
-
-      final totalDuration = endTime.difference(startTime).inSeconds;
-      final elapsed = now.difference(startTime).inSeconds;
-
-      return elapsed / totalDuration;
-    } catch (e) {
-      return 0.0;
-    }
-  }
 }

@@ -373,21 +373,31 @@ class _PlaylistsTab extends ConsumerWidget {
                         RegExp(r'/$'),
                         '',
                       );
-                      if (playlist == null) {
-                        await service.createPlaylist(
-                          name: nameController.text.trim(),
-                          dns: dns,
-                          username: usernameController.text.trim(),
-                          password: passwordController.text,
-                        );
-                      } else {
-                        await service.updatePlaylist(
-                          id: playlist.id,
-                          name: nameController.text.trim(),
-                          dns: dns,
-                          username: usernameController.text.trim(),
-                          password: passwordController.text,
-                        );
+                      try {
+                        if (playlist == null) {
+                          await service.createPlaylist(
+                            name: nameController.text.trim(),
+                            dns: dns,
+                            username: usernameController.text.trim(),
+                            password: passwordController.text,
+                          );
+                        } else {
+                          await service.updatePlaylist(
+                            id: playlist.id,
+                            name: nameController.text.trim(),
+                            dns: dns,
+                            username: usernameController.text.trim(),
+                            password: passwordController.text,
+                          );
+                        }
+                      } on ApiFailure catch (e) {
+                        // La fenêtre reste ouverte avec la saisie : elle se
+                        // fermait comme si l'enregistrement avait réussi.
+                        if (!dialogContext.mounted) return;
+                        setState(() => isLoading = false);
+                        ScaffoldMessenger.of(dialogContext)
+                            .showSnackBar(SnackBar(content: Text(e.message)));
+                        return;
                       }
                       if (dialogContext.mounted) Navigator.pop(dialogContext);
                       ref.invalidate(playlistsProvider);
@@ -412,8 +422,18 @@ class _PlaylistsTab extends ConsumerWidget {
       destructive: true,
     );
     if (!ok) return;
-    await PlaylistApiService().deletePlaylist(playlist.id);
+    String? failure;
+    try {
+      final deleted = await PlaylistApiService().deletePlaylist(playlist.id);
+      if (!deleted) failure = 'Suppression refusée par le serveur';
+    } on ApiFailure catch (e) {
+      failure = e.message;
+    }
     ref.invalidate(playlistsProvider);
+    if (failure != null && context.mounted) {
+      ScaffoldMessenger.of(context)
+          .showSnackBar(SnackBar(content: Text(failure)));
+    }
   }
 }
 

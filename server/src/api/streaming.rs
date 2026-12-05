@@ -10,6 +10,7 @@ use crate::models::PlaylistConfig;
 use crate::services::ffmpeg_sessions::{FfmpegSession, FfmpegSessionManager};
 use crate::services::gpu_fallback::{GpuHealth, is_gpu_failure};
 use crate::services::upstream_slots::{AccountLimits, UpstreamSlots, account_key_of};
+use crate::services::user_streams::UserStreams;
 use crate::state::AppState;
 use crate::util::log_redactor::redact_url;
 use crate::util::media_probe;
@@ -48,6 +49,8 @@ pub struct Streaming {
     limits: AccountLimits,
     /// Numérote les flux `turbo.ts` (un FFmpeg par requête).
     turbo_counter: AtomicU64,
+    /// Plafond de FFmpeg de streaming par utilisateur.
+    user_streams: Arc<UserStreams>,
 }
 
 struct Attempt {
@@ -437,20 +440,62 @@ impl Streaming {
             slots: Arc::new(UpstreamSlots::new()),
             limits: AccountLimits::from_panel(panel_client),
             turbo_counter: AtomicU64::new(0),
+            user_streams: Arc::new(UserStreams::from_env()),
         }
+    }
+
+    /// Plafond par utilisateur : ferme ses plus anciens flux si [id] porterait
+    /// leur nombre au-delà de `MAX_STREAMS_PER_USER`.
+    fn make_room_for_user(&self, owner: Option<&str>, id: &str) {
+        let Some(user) = owner else { return };
+        let closed = self.user_streams.make_room(user, id);
+        if !closed.is_empty() {
+            println!(
+                "[Streams] {id} : plafond par utilisateur atteint, {} fermé(s)",
+                closed.join(", ")
+            );
+        }
+    }
+
+    /// Inscrit [child] au plafond de [owner] jusqu'à sa mort. [release] ferme
+    /// le flux quand un plus récent prend sa place.
+    fn track_user_stream(
+        &self,
+        owner: Option<&str>,
+        id: &str,
+        child: ManagedChild,
+        release: Box<dyn Fn() + Send + Sync>,
+    ) {
+        let Some(user) = owner else { return };
+        let token = self.user_streams.register(user, id, release);
+        let streams = self.user_streams.clone();
+        let (user, id) = (user.to_string(), id.to_string());
+        tokio::spawn(async move {
+            child.wait().await;
+            streams.unregister(&user, &id, token);
+        });
     }
 
     /// Fait de la place chez le fournisseur avant d'ouvrir la connexion [id].
     async fn claim_upstream(&self, playlist: &PlaylistConfig, id: &str) {
+        let account = account_key_of(playlist);
         let max = self.limits.max_for(playlist);
-        let freed = self.slots.make_room(&account_key_of(playlist), max, id);
-        if freed.is_empty() {
+        let freed = self.slots.make_room(&account, max, id);
+        if !freed.is_empty() {
+            println!(
+                "[Upstream] {id} : {} coupé(s) (quota fournisseur : {max} connexion(s))",
+                freed.join(", ")
+            );
+        }
+        // Attendre la mort réelle de FFmpeg (SIGTERM puis SIGKILL après 5 s) :
+        // le créneau n'est libre chez le fournisseur qu'à ce moment.
+        let waited = self
+            .slots
+            .wait_released(&account, id, Duration::from_secs(15))
+            .await;
+        if freed.is_empty() && !waited {
             return;
         }
-        println!(
-            "[Upstream] {id} : {} coupé(s) (quota fournisseur : {max} connexion(s))",
-            freed.join(", ")
-        );
         // Laisser le panneau constater la fermeture : rouvrir aussitôt se
         // fait refuser sur les comptes à une seule connexion.
         tokio::time::sleep(Duration::from_secs(1)).await;
@@ -496,8 +541,13 @@ impl Streaming {
         args: &[String],
         min_segments: usize,
         upstream: Option<&PlaylistConfig>,
+        owner: Option<&str>,
     ) -> Attempt {
         let starting = self.sessions.needs_start(id, is_live);
+        if starting {
+            self.make_room_for_user(owner, id);
+            self.sessions.enforce_size_limit();
+        }
         if let (Some(playlist), true) = (upstream, starting) {
             self.claim_upstream(playlist, id).await;
         }
@@ -515,6 +565,16 @@ impl Streaming {
                 };
             }
         };
+        if starting {
+            let sessions = self.sessions.clone();
+            let release_id = id.to_string();
+            self.track_user_stream(
+                owner,
+                id,
+                session.child.clone(),
+                Box::new(move || sessions.kill_session(&release_id)),
+            );
+        }
         if let (Some(playlist), true) = (upstream, starting) {
             let sessions = self.sessions.clone();
             let release_id = id.to_string();
@@ -542,6 +602,7 @@ impl Streaming {
 
     /// Comme [run_session], avec repli CPU si l'encodage GPU échoue. Le repli
     /// garde le même identifiant : le lecteur ne s'aperçoit de rien.
+    #[allow(clippy::too_many_arguments)]
     async fn run_with_gpu_fallback(
         &self,
         id: &str,
@@ -550,10 +611,11 @@ impl Streaming {
         build_args: impl Fn(bool) -> Vec<String>,
         min_segments: usize,
         upstream: Option<&PlaylistConfig>,
+        owner: Option<&str>,
     ) -> Attempt {
         let gpu = want_gpu && self.gpu_health.available();
         let mut attempt = self
-            .run_session(id, is_live, &build_args(gpu), min_segments, upstream)
+            .run_session(id, is_live, &build_args(gpu), min_segments, upstream, owner)
             .await;
         if !attempt.ready && gpu && is_gpu_failure(attempt.error.as_deref()) {
             self.gpu_health.mark_failed();
@@ -563,7 +625,14 @@ impl Streaming {
             );
             self.sessions.kill_session(id);
             attempt = self
-                .run_session(id, is_live, &build_args(false), min_segments, upstream)
+                .run_session(
+                    id,
+                    is_live,
+                    &build_args(false),
+                    min_segments,
+                    upstream,
+                    owner,
+                )
                 .await;
         }
         attempt
@@ -659,10 +728,9 @@ impl Streaming {
         let Some(playlist) = state.get_playlist(req) else {
             return http::text(403, "No playlist");
         };
-        let target = format!(
-            "{}/live/{}/{}/{stream_id}.ts",
-            playlist.dns, playlist.username, playlist.password
-        );
+        let Some(target) = playlist.media_url("live", &format!("{stream_id}.ts")) else {
+            return http::text(403, "Invalid playlist address");
+        };
         let use_gpu = state.db.is_nvidia_gpu_enabled();
         let session_id = format!("live_{}_{stream_id}_{quality}", playlist.tag());
         if !self.sessions.contains(&session_id) {
@@ -695,6 +763,8 @@ impl Streaming {
                 "1000000",
                 "-analyzeduration",
                 "1000000",
+                "-protocol_whitelist",
+                crate::util::NETWORK_PROTOCOLS,
                 "-i",
             ]));
             args.push(target.clone());
@@ -729,6 +799,7 @@ impl Streaming {
                 build,
                 1,
                 Some(&playlist),
+                req.user_id.as_deref(),
             )
             .await;
         self.serve_session_playlist(
@@ -754,10 +825,9 @@ impl Streaming {
         let Some(playlist) = state.get_playlist(req) else {
             return http::text(403, "No playlist");
         };
-        let target = format!(
-            "{}/live/{}/{}/{stream_id}.ts",
-            playlist.dns, playlist.username, playlist.password
-        );
+        let Some(target) = playlist.media_url("live", &format!("{stream_id}.ts")) else {
+            return http::text(403, "Invalid playlist address");
+        };
         // Un identifiant par requête : deux onglets sur la même chaîne sont
         // deux connexions distinctes chez le fournisseur. `preview=1` : aperçu
         // muet du Direct, connexion cédable (voir register_upstream).
@@ -765,6 +835,7 @@ impl Streaming {
         let preview = req.query_param("preview").as_deref() == Some("1");
         let (upstream_id, yieldable) = turbo_slot(stream_id, n, preview);
         println!("[Live Turbo] {upstream_id}: {}", redact_url(&target));
+        self.make_room_for_user(req.user_id.as_deref(), &upstream_id);
         self.claim_upstream(&playlist, &upstream_id).await;
 
         let mut args = strings(&[
@@ -792,6 +863,8 @@ impl Streaming {
             "1000000",
             "-analyzeduration",
             "1000000",
+            "-protocol_whitelist",
+            crate::util::NETWORK_PROTOCOLS,
             "-i",
         ]);
         args.push(target);
@@ -845,6 +918,13 @@ impl Streaming {
         let last_delivered = Arc::new(AtomicU64::new(0));
         let ld = last_delivered.clone();
         let release_process = process.clone();
+        let release_user = process.clone();
+        self.track_user_stream(
+            req.user_id.as_deref(),
+            &upstream_id,
+            process.clone(),
+            Box::new(move || release_user.terminate()),
+        );
         self.register_upstream(
             &playlist,
             &upstream_id,
@@ -901,13 +981,15 @@ impl Streaming {
     /// reprise, le `MediaSource` du navigateur s'arrête net (« ça coupe au
     /// bout de 30 s ») : on rouvre la source tant que le client écoute.
     async fn direct_proxy(&self, state: &AppState, req: &Req, stream_id: &str) -> Resp {
+        if !is_valid_stream_id(stream_id) {
+            return http::text(400, "Invalid stream ID");
+        }
         let Some(playlist) = state.get_playlist(req) else {
             return http::text(403, "No playlist");
         };
-        let target = format!(
-            "{}/live/{}/{}/{stream_id}.ts",
-            playlist.dns, playlist.username, playlist.password
-        );
+        let Some(target) = playlist.media_url("live", &format!("{stream_id}.ts")) else {
+            return http::text(403, "Invalid playlist address");
+        };
         println!(
             "[Live Proxy] Forwarding {stream_id}: {}",
             redact_url(&target)
@@ -1074,13 +1156,13 @@ impl Streaming {
         };
         // Extension réelle (`container_extension`) : le panneau refuse un
         // `.mkv` imposé à un film stocké en `.mp4`.
-        let target = format!(
-            "{}/{base_path}/{}/{}/{stream_id}.{}",
-            playlist.dns,
-            playlist.username,
-            playlist.password,
+        let file = format!(
+            "{stream_id}.{}",
             vod_container_extension(params.get("ext").map(String::as_str))
         );
+        let Some(target) = playlist.media_url(base_path, &file) else {
+            return http::text(403, "Invalid playlist address");
+        };
         let use_gpu = state.db.is_nvidia_gpu_enabled();
         let session_id = format!("vod_{}_{stream_id}_{quality}", playlist.tag());
         if !self.sessions.contains(&session_id) {
@@ -1116,6 +1198,8 @@ impl Streaming {
                 "2000000",
                 "-probesize",
                 "5000000",
+                "-protocol_whitelist",
+                crate::util::NETWORK_PROTOCOLS,
                 "-i",
             ]));
             args.push(target.clone());
@@ -1152,6 +1236,7 @@ impl Streaming {
                 build,
                 1,
                 Some(&playlist),
+                req.user_id.as_deref(),
             )
             .await;
         self.serve_session_playlist(
@@ -1173,23 +1258,44 @@ impl Streaming {
         }
         match segments(rest).as_slice() {
             [id, "playlist.m3u8"] => self.recording_playlist(state, req, id).await,
-            [id, offset_key, segment] => self.recording_segment(id, offset_key, segment).await,
+            [id, offset_key, segment] => {
+                self.recording_segment(state, req, id, offset_key, segment)
+                    .await
+            }
             // Compat : playlist d'avant les offsets, encore en cache.
             [id, segment] => {
-                self.recording_segment(id, &recording_offset_key(0), segment)
+                self.recording_segment(state, req, id, &recording_offset_key(0), segment)
                     .await
             }
             _ => http::not_found(),
         }
     }
 
-    async fn recording_segment(&self, id: &str, offset_key: &str, segment: &str) -> Resp {
+    async fn recording_segment(
+        &self,
+        state: &AppState,
+        req: &Req,
+        id: &str,
+        offset_key: &str,
+        segment: &str,
+    ) -> Resp {
         if !is_valid_stream_id(id)
             || parse_recording_offset_key(offset_key).is_none()
             || segment.contains("..")
             || segment.contains('/')
         {
             return http::text(400, "Invalid request");
+        }
+        // Mêmes droits que la playlist : un compte ne lit que ses
+        // enregistrements (admin : tous).
+        if let Some(user) = &req.user
+            && !user.is_admin
+            && state
+                .db
+                .get_recording_by_id(id)
+                .is_none_or(|r| r.user_id != user.id)
+        {
+            return http::text(403, "Forbidden");
         }
         let session_id = format!("rec_{id}_{offset_key}");
         self.sessions.touch(&session_id);
@@ -1339,8 +1445,15 @@ impl Streaming {
             let use_gpu = state.db.is_nvidia_gpu_enabled();
             async move {
                 if copy_video {
-                    self.run_session(&session_id, false, &build(true, false), 3, None)
-                        .await
+                    self.run_session(
+                        &session_id,
+                        false,
+                        &build(true, false),
+                        3,
+                        None,
+                        req.user_id.as_deref(),
+                    )
+                    .await
                 } else {
                     self.run_with_gpu_fallback(
                         &session_id,
@@ -1349,6 +1462,7 @@ impl Streaming {
                         |gpu| build(false, gpu),
                         3,
                         None,
+                        req.user_id.as_deref(),
                     )
                     .await
                 }

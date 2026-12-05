@@ -13,6 +13,7 @@
 //! quart d'heure pour un match en HD), le fichier reste lisible pendant ce
 //! temps et n'est remplacé qu'une fois la version chapitrée complète.
 
+use crate::util::LockExt;
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -128,13 +129,13 @@ pub fn schedule(video: &Path, ffmpeg: String) {
         return;
     };
     let video = video.to_path_buf();
-    if !QUEUED.lock().unwrap().insert(video.clone()) {
+    if !QUEUED.lock_ok().insert(video.clone()) {
         return;
     }
     tokio::spawn(async move {
         let _slot = SLOT.acquire().await;
         process(&video, &comskip, &ffmpeg).await;
-        QUEUED.lock().unwrap().remove(&video);
+        QUEUED.lock_ok().remove(&video);
     });
 }
 

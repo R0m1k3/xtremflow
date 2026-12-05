@@ -8,6 +8,9 @@ import '../../../../features/iptv/widgets/live_widgets.dart';
 import '../screens/mobile_player_screen.dart';
 import '../../../../core/models/iptv_models.dart';
 import '../../../../core/models/playlist_config.dart';
+import '../../../../core/utils/channel_filter.dart';
+import '../../../../core/utils/debouncer.dart';
+import '../../../../core/utils/memo.dart';
 import '../../../../core/theme/app_colors.dart';
 import '../../../../core/theme/app_theme.dart';
 
@@ -25,12 +28,41 @@ class _MobileLiveTVTabState extends ConsumerState<MobileLiveTVTab> {
   String _searchQuery = '';
   bool _showFavoritesOnly = false;
 
+  /// Anti-rebond de la saisie et listes filtrées mémorisées (jusqu'à 57 000
+  /// chaînes : pas de parcours complet à chaque image).
+  final Debouncer _searchDebounce = Debouncer();
+  final Memo<List<Channel>> _searchMemo = Memo();
+  final Memo<List<Channel>> _favoritesMemo = Memo();
+  final Memo<List<String>> _categoriesMemo = Memo();
+
   @override
   void initState() {
     super.initState();
     _searchController.addListener(() {
-      setState(() => _searchQuery = _searchController.text.toLowerCase());
+      final q = _searchController.text.toLowerCase();
+      if (q == _searchQuery) {
+        _searchDebounce.cancel();
+        return;
+      }
+      void apply() {
+        if (mounted) setState(() => _searchQuery = q);
+      }
+
+      // Effacer est immédiat, la saisie attend la fin de la frappe.
+      if (q.isEmpty) {
+        _searchDebounce.cancel();
+        apply();
+      } else {
+        _searchDebounce.run(apply);
+      }
     });
+  }
+
+  @override
+  void dispose() {
+    _searchDebounce.cancel();
+    _searchController.dispose();
+    super.dispose();
   }
 
   @override
@@ -39,7 +71,10 @@ class _MobileLiveTVTabState extends ConsumerState<MobileLiveTVTab> {
       liveChannelsByPlaylistProvider(widget.playlist),
     );
     final favorites = ref.watch(favoritesProvider);
-    final settings = ref.watch(iptvSettingsProvider);
+    // On ne se reconstruit que si le filtre Direct change ; la valeur lue est la
+    // plus récente.
+    ref.watch(iptvSettingsProvider.select((s) => s.liveTvCategoryFilter));
+    final settings = ref.read(iptvSettingsProvider);
 
     return Scaffold(
       backgroundColor: Colors.transparent, // Handled by MobileScaffold
@@ -116,25 +151,31 @@ class _MobileLiveTVTabState extends ConsumerState<MobileLiveTVTab> {
           ),
         ),
         data: (groupedChannels) {
-          var categories = groupedChannels.keys.toList();
-          if (settings.liveTvKeywords.isNotEmpty) {
-            categories = categories
-                .where((cat) => settings.matchesLiveTvFilter(cat))
-                .toList();
-          }
+          final categories = _categoriesMemo.get(
+            [groupedChannels, settings.liveTvCategoryFilter],
+            () {
+              final all = groupedChannels.keys.toList();
+              return settings.liveTvKeywords.isEmpty
+                  ? all
+                  : all.where((cat) => settings.matchesLiveTvFilter(cat)).toList();
+            },
+          );
           // REMOVED alphabetic sort to respect server/settings order
 
           List<Channel> displayedChannels = [];
           if (_searchQuery.isNotEmpty) {
-            displayedChannels = groupedChannels.values
-                .expand((l) => l)
-                .where((c) => c.name.toLowerCase().contains(_searchQuery))
-                .toList();
+            displayedChannels = _searchMemo.get(
+              [groupedChannels, _searchQuery],
+              () => filterChannelsByName(
+                groupedChannels.values.expand((l) => l),
+                _searchQuery,
+              ),
+            );
           } else if (_showFavoritesOnly) {
-            displayedChannels = groupedChannels.values
-                .expand((l) => l)
-                .where((c) => favorites.contains(c.streamId))
-                .toList();
+            displayedChannels = _favoritesMemo.get(
+              [groupedChannels, favorites],
+              () => favoriteChannels(groupedChannels, favorites),
+            );
           } else {
             if (_selectedCategory == null && categories.isNotEmpty) {
               _selectedCategory = categories.first;

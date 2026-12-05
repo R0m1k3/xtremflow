@@ -5,6 +5,7 @@
 //! et la playlist de lecture est rechargée en continu — sans cache, ffprobe
 //! tournerait en boucle.
 
+use crate::util::LockExt;
 use std::collections::HashMap;
 use std::sync::{LazyLock, Mutex};
 use std::time::UNIX_EPOCH;
@@ -14,6 +15,8 @@ struct CacheEntry {
     mtime_ms: u128,
     value: String,
 }
+
+const MAX_PROBE_CACHE: usize = 5000;
 
 static CACHE: LazyLock<Mutex<HashMap<String, CacheEntry>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
@@ -72,7 +75,7 @@ async fn probe(path: &str, field: &str, args: &[&str]) -> Option<String> {
     let (size, mtime_ms) = stat(path)?;
     let key = format!("{field}@{path}");
     {
-        let cache = CACHE.lock().unwrap();
+        let cache = CACHE.lock_ok();
         if let Some(entry) = cache.get(&key)
             && entry.size == size
             && entry.mtime_ms == mtime_ms
@@ -101,7 +104,13 @@ async fn probe(path: &str, field: &str, args: &[&str]) -> Option<String> {
     if first.is_empty() || first == "N/A" {
         return None;
     }
-    CACHE.lock().unwrap().insert(
+    let mut cache = CACHE.lock_ok();
+    // Une entrée par (fichier, champ), jamais retirée : on la borne. Un
+    // dépassement vide tout, les sondes se refont à la demande.
+    if cache.len() >= MAX_PROBE_CACHE {
+        cache.clear();
+    }
+    cache.insert(
         key,
         CacheEntry {
             size,

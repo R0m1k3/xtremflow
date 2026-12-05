@@ -10,10 +10,14 @@ import '../providers/favorites_provider.dart';
 import '../screens/player_screen.dart';
 import '../../../core/models/iptv_models.dart';
 import '../../../core/models/playlist_config.dart';
+import '../../../core/navigation/page_visibility.dart';
 import '../../../core/navigation/search_requests.dart';
 import '../../../core/theme/app_colors.dart';
 import '../../../core/theme/app_theme.dart';
+import '../../../core/utils/channel_filter.dart';
+import '../../../core/utils/debouncer.dart';
 import '../../../core/utils/group_label.dart';
+import '../../../core/utils/memo.dart';
 import '../../../core/widgets/themed_loading_screen.dart';
 import '../../../core/widgets/tv_focusable.dart';
 import 'live_preview_controller.dart';
@@ -44,6 +48,13 @@ class _LiveTVTabState extends ConsumerState<LiveTVTab>
   final FocusNode _searchFocus = FocusNode(debugLabel: 'live-search');
   String _query = '';
 
+  /// Anti-rebond de la saisie ; les listes filtrées sont mémorisées pour ne
+  /// pas parcourir le catalogue (jusqu'à 57 000 chaînes) à chaque image.
+  final Debouncer _searchDebounce = Debouncer();
+  final Memo<List<Channel>> _searchMemo = Memo();
+  final Memo<List<Channel>> _favoritesMemo = Memo();
+  final Memo<List<String>> _categoriesMemo = Memo();
+
   /// Open group (category name), or « Chaînes favorites ».
   String? _openGroup;
   bool _favoritesOpen = false;
@@ -59,18 +70,40 @@ class _LiveTVTabState extends ConsumerState<LiveTVTab>
     super.initState();
     _searchController.addListener(() {
       final q = _searchController.text.trim().toLowerCase();
-      if (q == _query) return;
-      setState(() {
-        _query = q;
-        _current = null;
-      });
-      _preview.stop();
+      if (q == _query) {
+        _searchDebounce.cancel();
+        return;
+      }
+      void apply() {
+        if (!mounted) return;
+        setState(() {
+          _query = q;
+          _current = null;
+        });
+        _preview.stop();
+      }
+
+      // Effacer la recherche est immédiat, la saisie attend la fin de la frappe.
+      if (q.isEmpty) {
+        _searchDebounce.cancel();
+        apply();
+      } else {
+        _searchDebounce.run(apply);
+      }
     });
     searchRequests.addListener(_onSearchRequest);
+    pageVisible.addListener(_onPageVisibility);
+  }
+
+  /// Page du navigateur cachée : l'aperçu rend sa connexion.
+  void _onPageVisibility() {
+    if (!pageVisible.value) _preview.stop();
   }
 
   @override
   void dispose() {
+    _searchDebounce.cancel();
+    pageVisible.removeListener(_onPageVisibility);
     searchRequests.removeListener(_onSearchRequest);
     _searchController.dispose();
     _searchFocus.dispose();
@@ -152,7 +185,10 @@ class _LiveTVTabState extends ConsumerState<LiveTVTab>
     final channelsAsync = ref.watch(
       liveChannelsByPlaylistProvider(widget.playlist),
     );
-    final settings = ref.watch(iptvSettingsProvider);
+    // On ne se reconstruit que si le filtre Direct ou l'aperçu change ; la valeur lue est la
+    // plus récente.
+    ref.watch(iptvSettingsProvider.select((s) => (s.liveTvCategoryFilter, s.livePreview)));
+    final settings = ref.read(iptvSettingsProvider);
 
     return channelsAsync.when(
       loading: () => const ThemedLoading(),
@@ -176,12 +212,17 @@ class _LiveTVTabState extends ConsumerState<LiveTVTab>
         ),
       ),
       data: (grouped) {
-        var categories = grouped.keys.toList();
-        if (settings.liveTvKeywords.isNotEmpty) {
-          categories = categories
-              .where((c) => settings.matchesLiveTvFilter(c))
-              .toList();
-        }
+        // Mémorisé : même liste (identique) tant que le catalogue et le
+        // filtre ne changent pas, ce qui permet de mémoriser aussi la recherche.
+        final categories = _categoriesMemo.get(
+          [grouped, settings.liveTvCategoryFilter],
+          () {
+            final all = GroupLabel.franceFirst(grouped.keys);
+            return settings.liveTvKeywords.isEmpty
+                ? all
+                : all.where((c) => settings.matchesLiveTvFilter(c)).toList();
+          },
+        );
         return _inList
             ? _buildChannelView(grouped, categories, settings)
             : _buildGroupsView(grouped, categories);
@@ -244,9 +285,8 @@ class _LiveTVTabState extends ConsumerState<LiveTVTab>
         .categoriesOf(playlistId)
         .where((c) => grouped.containsKey(c))
         .toList();
-    final favoriteCount = grouped.values
-        .expand((l) => l)
-        .where((c) => favorites.contains(c.streamId))
+    final favoriteCount = _favoritesMemo
+        .get([grouped, favorites], () => favoriteChannels(grouped, favorites))
         .length;
 
     final favoriteCards = <Widget>[
@@ -348,17 +388,16 @@ class _LiveTVTabState extends ConsumerState<LiveTVTab>
     final List<Channel> channels;
     if (_query.isNotEmpty) {
       kind = _ListKind.search;
-      channels = [
-        for (final cat in categories)
-          for (final c in grouped[cat] ?? const <Channel>[])
-            if (c.name.toLowerCase().contains(_query)) c,
-      ];
+      channels = _searchMemo.get(
+        [grouped, categories, _query],
+        () => searchChannelsInCategories(grouped, categories, _query),
+      );
     } else if (_favoritesOpen) {
       kind = _ListKind.favorites;
-      channels = grouped.values
-          .expand((l) => l)
-          .where((c) => favorites.contains(c.streamId))
-          .toList();
+      channels = _favoritesMemo.get(
+        [grouped, favorites],
+        () => favoriteChannels(grouped, favorites),
+      );
     } else {
       kind = _ListKind.group;
       channels = grouped[_openGroup] ?? const [];

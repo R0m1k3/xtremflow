@@ -199,6 +199,11 @@
     this.preview = p.get('preview') === '1';
     this._previewSent = null;
 
+    // Numéro de l'iframe attribué par le parent (`gen=`) et recopié dans
+    // chaque message : le parent écarte ainsi ce qu'une iframe déjà
+    // remplacée (zap, changement de qualité) émet encore.
+    this.gen = p.get('gen');
+
     // Décalage du média par rapport au début du contenu. Un enregistrement
     // ouvert à 45 min est transcodé par FFmpeg *depuis* 45 min : le média
     // commence à 0 alors que la lecture, elle, est à 2700 s. Tout ce qui
@@ -331,6 +336,7 @@
     // Un aperçu ne parle que de son état : ses positions ou son activité ne
     // doivent pas atteindre un autre lecteur ouvert par le parent.
     if (this.preview && (!msg || msg.type !== 'preview_state')) return;
+    if (msg && this.gen !== null && this.gen !== undefined) msg.gen = this.gen;
     // Cible restreinte à notre origine : l'iframe est toujours même-origine
     // que le parent Flutter, un wildcard '*' livrerait l'état du player à
     // n'importe quelle page qui embarquerait player.html.
@@ -606,6 +612,11 @@
       // Un aperçu est muet : une piste audio illisible ne le gêne pas.
       if (self.preview) return;
       if (self._destroyed || self._audioFallbackDone) return;
+      if (self.mpegts !== player) return;
+      if (self._videoUnsupported(mediaInfo)) {
+        self._fallbackTranscoded(player, 'video_codec');
+        return;
+      }
       if (mediaInfo && mediaInfo.hasAudio) return;
 
       var hlsUrl = self._hlsEquivalent(self.url);
@@ -631,9 +642,25 @@
     player.on(mpegts.Events.ERROR, function (type, detail) {
       self.log('Erreur MPEG-TS : ' + type + ' / ' + detail);
       if (self._destroyed) return;
+      // Lecteur déjà remplacé (bascule HLS, recréation) : ses dernières
+      // erreurs ne concernent plus ce qui est à l'écran.
+      if (self.mpegts !== player) return;
       if (self.preview) { self._previewFailed(); return; }
       self._stats.errors++;
       self._report('mpegts_error', { detail: type + '/' + detail });
+
+      // Le navigateur refuse ce qu'on lui donne à décoder (vidéo HEVC/H.265
+      // sur Chrome sans décodeur matériel, Firefox…) : recréer le lecteur ou
+      // recopier la même vidéo en HLS n'y change rien. Si le codec est connu
+      // et illisible, conversion en H.264 tout de suite ; sinon on le note
+      // pour que le secours, après les essais, convertisse aussi.
+      if (detail === 'MediaMSEError') {
+        self._mseError = true;
+        if (self._videoUnsupported(player.mediaInfo)) {
+          self._fallbackTranscoded(player, 'video_codec');
+          return;
+        }
+      }
 
       // Chaque recréation relance un FFmpeg côté serveur : sur un serveur
       // déjà saturé, recréer sans fin toutes les 1,2 s ne faisait
@@ -652,7 +679,7 @@
         } catch (e) {}
         self.mpegts = null;
 
-        var hlsUrl = self._hlsEquivalent(self.url);
+        var hlsUrl = self._hlsEquivalent(self.url, self._mseError ? 'high' : 'source');
         if (!hlsUrl) {
           self.onError('Flux indisponible');
           return;
@@ -669,7 +696,10 @@
       self._escalate('erreur MPEG-TS');
       // Recréation propre avec le nouveau profil.
       setTimeout(function () {
-        if (self._destroyed) return;
+        // Bascule sur le flux converti entre-temps (MEDIA_INFO a révélé un
+        // codec illisible) : recréer mpegts.js sur la playlist HLS cassait
+        // l'image qui venait d'apparaître, en boucle (vu en prod sur le HEVC).
+        if (self._destroyed || self.mpegts !== player) return;
         try {
           player.unload();
           player.detachMediaElement();
@@ -685,19 +715,49 @@
     this._attemptPlay();
   };
 
+  /// Vrai si mpegts.js a reconnu le codec vidéo et que le navigateur ne sait
+  /// pas le décoder (cas mesuré : chaînes « RAW » en HEVC du fournisseur
+  /// World 8K, refusées par Chrome avec MediaMSEError). Faux si on ne sait pas.
+  XFPlayer.prototype._videoUnsupported = function (mediaInfo) {
+    var codec = mediaInfo && mediaInfo.hasVideo !== false && mediaInfo.videoCodec;
+    var MS = global.MediaSource || global.ManagedMediaSource;
+    if (!codec || !MS || typeof MS.isTypeSupported !== 'function') return false;
+    return !MS.isTypeSupported('video/mp4; codecs="' + codec + '"');
+  };
+
+  /// Abandonne mpegts.js pour la route HLS en qualité `high` : le serveur
+  /// convertit la vidéo en H.264, lisible partout (GPU si activé).
+  XFPlayer.prototype._fallbackTranscoded = function (player, reason) {
+    var hlsUrl = this._hlsEquivalent(this.url, 'high');
+    if (!hlsUrl || this._audioFallbackDone) return;
+    this._audioFallbackDone = true;
+    this.log('Vidéo illisible par ce navigateur (' + reason + ') — conversion H.264');
+    this._report('fallback_hls', { detail: reason });
+    this.onLoading('Format vidéo incompatible — conversion');
+    try {
+      player.unload();
+      player.detachMediaElement();
+      player.destroy();
+    } catch (e) {}
+    this.mpegts = null;
+    this.url = hlsUrl;
+    if (this._canPlayNativeHls()) this._playDirect(hlsUrl);
+    else this._startHls();
+  };
+
   /// `/api/live/<id>/turbo.ts` (ou l'ancien `/api/live/<id>.ts`)
-  /// → `/api/live/<id>/source/playlist.m3u8`.
+  /// → `/api/live/<id>/<quality>/playlist.m3u8` (`source` par défaut).
   ///
   /// Filet de sécurité : la route turbo réencode déjà l'audio en AAC côté
   /// serveur, donc ce fallback ne devrait plus jamais se déclencher — il
   /// reste pour couvrir un flux sans piste audio exploitable du tout.
   /// Renvoie `null` si l'URL n'est pas un flux live direct — rien à tenter.
-  XFPlayer.prototype._hlsEquivalent = function (url) {
+  XFPlayer.prototype._hlsEquivalent = function (url, quality) {
     var match = /^(.*\/api\/live\/)([^/?#]+)(?:\/turbo)?\.ts(\?.*)?$/.exec(url);
     if (!match) return null;
     // La query (dont ?playlist=<id>) est conservée : sans elle le serveur
     // servirait la chaîne de même numéro sur une autre IPTV.
-    return match[1] + match[2] + '/source/playlist.m3u8' + (match[3] || '');
+    return match[1] + match[2] + '/' + (quality || 'source') + '/playlist.m3u8' + (match[3] || '');
   };
 
   // ---------------- Lecture directe ----------------
@@ -1069,8 +1129,29 @@
           v.muted = false;
           if (v.volume === 0) v.volume = 1;
           break;
+        case 'request_fullscreen':
+          // Secours du parent quand le plein écran du document est refusé.
+          try {
+            var enter = v.requestFullscreen || v.webkitRequestFullscreen ||
+              v.webkitEnterFullscreen;
+            if (enter) enter.call(v);
+          } catch (e) {}
+          break;
       }
     });
+    // Le parent attend ce signal pour envoyer volume et vitesse : envoyés
+    // à l'aveugle après un délai, ils se perdaient quand la page n'était
+    // pas encore chargée, et le son revenait alors qu'il était coupé.
+    this.send({ type: 'player_ready' });
+  };
+
+  /**
+   * Échec définitif (après les nouveaux essais de la page) : le parent
+   * l'affiche et propose de réessayer. Avant, l'erreur restait dans l'iframe,
+   * sans bouton, sous une interface qui continuait d'afficher « lecture ».
+   */
+  XFPlayer.prototype.reportFatal = function (message) {
+    this.send({ type: 'playback_error', message: String(message || '') });
   };
 
   XFPlayer.prototype.destroy = function () {
