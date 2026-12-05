@@ -45,6 +45,9 @@ struct Inner {
     state: Mutex<State>,
 }
 
+/// Plafond des octets de logos gardés en mémoire.
+const MAX_LOGO_BYTES: usize = 48 * 1024 * 1024;
+
 #[derive(Default)]
 struct State {
     listings: HashMap<&'static str, Arc<Listing>>,
@@ -123,7 +126,16 @@ impl LogoCatalog {
             .await
             .ok()
             .flatten()?;
-        self.inner.lock().bytes.insert(url, bytes.clone());
+        {
+            let mut state = self.inner.lock();
+            // Logos gardés en mémoire : plafonnés en octets (un PNG pèse de
+            // quelques Ko à plusieurs dizaines), vidés d'un coup au plafond.
+            let total: usize = state.bytes.values().map(Bytes::len).sum();
+            if total + bytes.len() > MAX_LOGO_BYTES {
+                state.bytes.clear();
+            }
+            state.bytes.insert(url, bytes.clone());
+        }
         Some(bytes)
     }
 

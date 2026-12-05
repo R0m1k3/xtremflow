@@ -34,6 +34,9 @@ pub fn missing_image_response() -> Resp {
     )
 }
 
+const MAX_TRACKED_HOSTS: usize = 1000;
+const MAX_PLAYLIST_CACHE: usize = 1000;
+
 /// Mémoire courte des hôtes d'images injoignables.
 ///
 /// POURQUOI : les URL de picons pointent chez l'hébergeur du revendeur, pas
@@ -86,6 +89,11 @@ impl AssetFailureCache {
         let key = host.to_lowercase();
         let count = {
             let mut failures = self.failures.lock_ok();
+            // L'hôte vient de l'URL demandée par le client : le nombre
+            // d'hôtes suivis est borné.
+            if failures.len() >= MAX_TRACKED_HOSTS && !failures.contains_key(&key) {
+                failures.clear();
+            }
             let count = failures.entry(key.clone()).or_insert(0);
             *count += 1;
             *count
@@ -202,10 +210,21 @@ impl ProxyHandler {
             return Some(playlist.clone());
         }
         let playlist = state.get_playlist(req)?;
-        self.playlist_cache.lock_ok().insert(
-            key,
-            (playlist.clone(), Instant::now() + Duration::from_secs(300)),
-        );
+        {
+            let mut cache = self.playlist_cache.lock_ok();
+            // Entrées expirées jamais retirées : purge au plafond.
+            if cache.len() >= MAX_PLAYLIST_CACHE {
+                let now = Instant::now();
+                cache.retain(|_, (_, expiry)| now < *expiry);
+                if cache.len() >= MAX_PLAYLIST_CACHE {
+                    cache.clear();
+                }
+            }
+            cache.insert(
+                key,
+                (playlist.clone(), Instant::now() + Duration::from_secs(300)),
+            );
+        }
         Some(playlist)
     }
 
