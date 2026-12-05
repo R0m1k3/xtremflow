@@ -35,6 +35,29 @@
 - **Raccourcis** : touche Retour des télécommandes, touches média (lecture, pause, stop, avance et retour rapides, chaîne ±, volume ±), ↑/↓ pour le volume hors direct, numéro de chaîne au clavier en direct, Page préc./suiv. pour zapper
 - Plein écran de secours pris en charge par le lecteur quand le navigateur refuse celui de la page
 - **Tests** : dialogue entre l'interface et le lecteur vérifié dans un navigateur (`flutter test --platform chrome test/chrome`), messages du lecteur côté JavaScript, logique des raccourcis
+### 🛡️ Fiabilité du serveur
+- **Arrêt des FFmpeg garanti** : SIGTERM, puis SIGKILL si le processus vit encore après 5 s. Un FFmpeg bloqué sur une lecture réseau ne garde plus sa connexion chez le fournisseur
+- **Zapping sur un compte à une seule connexion** : la connexion précédente n'est rendue qu'une fois son FFmpeg réellement terminé, la suivante n'est plus refusée par le panneau
+- **Arrêt propre du serveur** : les flux directs « turbo » et les captures sont arrêtés comme les sessions HLS, et le serveur attend la fin réelle des processus (20 s au plus) avant de sortir ; plus de FFmpeg orphelin après `docker stop`. `stop_grace_period: 30s` ajouté aux fichiers compose
+- **Disque plein pendant un enregistrement** : l'enregistrement s'arrête avec le motif « Disque plein : enregistrement arrêté » au lieu de se reconnecter en boucle ; le début capturé reste en `.ts`. L'espace libre (`MIN_FREE_DISK_MB`) est aussi vérifié à chaque reconnexion, et une conversion en MKV qui manque de place le dit
+- **Plafond de lectures par utilisateur** (`MAX_STREAMS_PER_USER`, 4 par défaut) : au-delà, la lecture la plus ancienne de l'utilisateur est fermée pour faire place à la nouvelle
+- **Dossier HLS temporaire plafonné** (`HLS_TMP_MAX_MB`, 4096 par défaut) : les sessions inactives les plus anciennes sont purgées au-delà, au lieu de remplir le disque du conteneur
+- **Santé** : nouvelle route `GET /api/health` (sans connexion : base, FFmpeg, planificateur ; 200 ou 503) ; le `HEALTHCHECK` de l'image l'utilise via `server --healthcheck`, sans curl
+- **Journal plus court** : plus de ligne pour chaque segment HLS ou logo servi, ni pour chaque requête du proxy (seuls les échecs sont écrits) ; les lignes « Live Turbo », « Live HLS » et « Player » restent
+- **Un bug ne fige plus tout le serveur** : une panique dans une tâche n'empoisonne plus les verrous partagés pour toutes les suivantes
+
+### 🔒 Sécurité du serveur
+- **Adresse du serveur IPTV contrôlée** à l'ajout et à la modification d'une playlist : http(s) seulement, sans `#`, `?` ni identifiants, et jamais vers une adresse interne. Avant, un compte pouvait y mettre une adresse quelconque et se faire renvoyer par le serveur le contenu d'une URL du réseau local, ou faire lire un fichier à FFmpeg (`file:`, `concat:`). Une playlist déjà enregistrée avec une adresse refusée n'est plus appelée ; le journal l'indique
+- **Tous les appels sortants** (panneau, guide, logos, captures) passent par le contrôle des adresses résolues, redirections comprises. Un panneau hébergé sur le réseau local doit figurer dans `PROXY_ALLOW_PRIVATE_HOSTS`, y compris par son adresse IP, que le proxy d'images accepte désormais aussi
+- **Identifiants encodés dans les URL du panneau** : un mot de passe contenant `#`, `?`, `/` ou `&` cassait la lecture
+- **FFmpeg limité au réseau** (`-protocol_whitelist`) quand il lit une URL
+- **Proxy d'images en lecture seule** (GET/HEAD) : il relayait aussi les POST vers n'importe quel hôte. Une réponse sort toujours sous un type d'image et dans un bac à sable, ce qui empêche une fausse image en HTML d'exécuter un script avec la session du visiteur
+- **Captures du planificateur authentifiées par un jeton interne** : une requête venue de la machine elle-même passait sans session. Le paramètre `playlist` d'une adresse de flux fournie par le client est remplacé par l'IPTV du compte
+- **Sessions** : changer le mot de passe d'un compte ferme ses sessions ; cookie `Secure` derrière HTTPS ; le dernier administrateur ne peut plus perdre son statut ; les segments d'un enregistrement sont réservés à son propriétaire
+- **CORS** : les origines `localhost` ne sont plus admises qu'avec `CORS_ALLOW_LOCALHOST=1` (développement)
+- Corps de requête limité à 1 Mo (16 Mo lus avant toute authentification auparavant)
+- **Enregistrements sur un autre port** : le serveur s'appelait lui-même sur le port 8089 écrit en dur ; lancé avec un autre `--port`, aucun enregistrement ne démarrait
+- **Tests** : routes d'authentification, droits sur les playlists, proxy et jeton interne (`server.rs`, aucun test jusque-là)
 
 ### 🎬 Interface web « Salle obscure » (v1.1.0)
 - **Même charte que xtremobile** : palette graphite, un seul accent (le bleu du logo), rouge réservé à la progression du programme en cours ; police Figtree embarquée (400/500/600, plus aucune requête vers Google Fonts) ; cartes en verre sans flou ; élément focalisé en carte claire. Tous les libellés en français

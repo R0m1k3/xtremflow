@@ -8,6 +8,7 @@
 //! - le dossier temporaire HLS est vidé au démarrage (orphelins d'un crash)
 //! - l'arrêt du serveur tue tout (pas d'FFmpeg orphelin après `docker stop`)
 
+use crate::util::LockExt;
 use crate::util::log_redactor::redact_url;
 use crate::util::process::ManagedChild;
 use std::collections::{HashMap, VecDeque};
@@ -20,6 +21,13 @@ use tokio::io::{AsyncBufReadExt, BufReader};
 
 const LIVE_IDLE_TIMEOUT: Duration = Duration::from_secs(4 * 60);
 const VOD_IDLE_TIMEOUT: Duration = Duration::from_secs(15 * 60);
+
+/// Taille maximale du dossier HLS temporaire (`HLS_TMP_MAX_MB`, 0 = sans limite).
+const DEFAULT_HLS_TMP_MAX_MB: u64 = 4096;
+
+/// Une session demandée depuis moins de ce délai est tenue pour regardée :
+/// jamais purgée pour faire de la place.
+const PURGE_MIN_IDLE: Duration = Duration::from_secs(30);
 
 /// Playlist d'un direct non réécrite depuis ce délai : FFmpeg est bloqué.
 const LIVE_STALL_TIMEOUT: Duration = Duration::from_secs(45);
@@ -66,8 +74,7 @@ impl FfmpegSession {
 
     fn stderr_text(&self) -> String {
         self.recent_stderr
-            .lock()
-            .unwrap()
+            .lock_ok()
             .iter()
             .cloned()
             .collect::<String>()
@@ -78,7 +85,48 @@ impl FfmpegSession {
 
 pub struct FfmpegSessionManager {
     pub base_dir: PathBuf,
+    /// Taille maximale du dossier HLS en octets (0 = sans limite).
+    max_bytes: u64,
     sessions: Mutex<HashMap<String, Arc<FfmpegSession>>>,
+}
+
+/// Taille cumulée des fichiers sous [dir] (0 si absent).
+fn dir_size(dir: &Path) -> u64 {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return 0;
+    };
+    entries
+        .flatten()
+        .map(|e| match e.metadata() {
+            Ok(m) if m.is_dir() => dir_size(&e.path()),
+            Ok(m) => m.len(),
+            Err(_) => 0,
+        })
+        .sum()
+}
+
+/// Sessions à fermer pour passer de [total] octets sous [max] : les plus
+/// inactives d'abord, jamais celles demandées depuis moins de
+/// [PURGE_MIN_IDLE]. [sessions] : (identifiant, inactivité, taille).
+fn sessions_to_purge(sessions: &[(String, Duration, u64)], total: u64, max: u64) -> Vec<String> {
+    if total <= max {
+        return Vec::new();
+    }
+    let mut idle: Vec<&(String, Duration, u64)> = sessions
+        .iter()
+        .filter(|(_, idle, _)| *idle >= PURGE_MIN_IDLE)
+        .collect();
+    idle.sort_by_key(|(_, idle, _)| std::cmp::Reverse(*idle));
+    let mut remaining = total;
+    let mut out = Vec::new();
+    for (id, _, size) in idle {
+        if remaining <= max {
+            break;
+        }
+        remaining = remaining.saturating_sub(*size);
+        out.push(id.clone());
+    }
+    out
 }
 
 fn playlist_contains(path: &Path, needle: &str) -> bool {
@@ -87,9 +135,42 @@ fn playlist_contains(path: &Path, needle: &str) -> bool {
 
 impl FfmpegSessionManager {
     pub fn new(base_dir: PathBuf) -> Self {
+        let max_mb = std::env::var("HLS_TMP_MAX_MB")
+            .ok()
+            .and_then(|v| v.trim().parse().ok())
+            .unwrap_or(DEFAULT_HLS_TMP_MAX_MB);
         Self {
             base_dir,
+            max_bytes: max_mb.saturating_mul(1024 * 1024),
             sessions: Mutex::new(HashMap::new()),
+        }
+    }
+
+    /// Ramène le dossier HLS sous `HLS_TMP_MAX_MB` en fermant les sessions
+    /// inactives les plus anciennes (jamais une session regardée).
+    ///
+    /// POURQUOI : les films et enregistrements transcodés gardent tous leurs
+    /// segments jusqu'au délai d'inactivité (15 min) ; quelques films
+    /// consécutifs remplissaient le disque du conteneur.
+    pub fn enforce_size_limit(&self) {
+        if self.max_bytes == 0 {
+            return;
+        }
+        let candidates: Vec<(String, Duration, u64)> = {
+            let sessions = self.sessions.lock_ok();
+            sessions
+                .values()
+                .map(|s| (s.id.clone(), s.idle_for(), dir_size(&s.dir)))
+                .collect()
+        };
+        let total = dir_size(&self.base_dir);
+        for id in sessions_to_purge(&candidates, total, self.max_bytes) {
+            println!(
+                "[FFmpegManager] Dossier HLS trop gros ({} Mo, limite {} Mo) : purge de {id}",
+                total / (1024 * 1024),
+                self.max_bytes / (1024 * 1024)
+            );
+            self.kill_session(&id);
         }
     }
 
@@ -109,12 +190,13 @@ impl FfmpegSessionManager {
             loop {
                 interval.tick().await;
                 this.reap();
+                this.enforce_size_limit();
             }
         });
     }
 
     pub fn get(&self, id: &str) -> Option<Arc<FfmpegSession>> {
-        self.sessions.lock().unwrap().get(id).cloned()
+        self.sessions.lock_ok().get(id).cloned()
     }
 
     /// Marque une session comme utilisée (routes de playlist ET de segment).
@@ -125,7 +207,7 @@ impl FfmpegSessionManager {
     }
 
     pub fn contains(&self, id: &str) -> bool {
-        self.sessions.lock().unwrap().contains_key(id)
+        self.sessions.lock_ok().contains_key(id)
     }
 
     fn needs_start_for(existing: Option<&Arc<FfmpegSession>>, is_live: bool) -> bool {
@@ -145,7 +227,7 @@ impl FfmpegSessionManager {
     /// Vrai si [get_or_start] lancerait un nouveau processus — donc une
     /// nouvelle connexion au fournisseur.
     pub fn needs_start(&self, id: &str, is_live: bool) -> bool {
-        let sessions = self.sessions.lock().unwrap();
+        let sessions = self.sessions.lock_ok();
         Self::needs_start_for(sessions.get(id), is_live)
     }
 
@@ -158,7 +240,7 @@ impl FfmpegSessionManager {
         ffmpeg_path: &str,
         args: &[String],
     ) -> std::io::Result<Arc<FfmpegSession>> {
-        let mut sessions = self.sessions.lock().unwrap();
+        let mut sessions = self.sessions.lock_ok();
         let existing = sessions.get(id).cloned();
         if let Some(existing) = &existing {
             if !Self::needs_start_for(Some(existing), is_live) {
@@ -205,7 +287,7 @@ impl FfmpegSessionManager {
                 let mut lines = BufReader::new(stderr).lines();
                 while let Ok(Some(line)) = lines.next_line().await {
                     {
-                        let mut recent = s.recent_stderr.lock().unwrap();
+                        let mut recent = s.recent_stderr.lock_ok();
                         recent.push_back(format!("{line}\n"));
                         if recent.len() > 20 {
                             recent.pop_front();
@@ -277,7 +359,7 @@ impl FfmpegSessionManager {
     }
 
     pub fn kill_session(&self, id: &str) {
-        let Some(session) = self.sessions.lock().unwrap().remove(id) else {
+        let Some(session) = self.sessions.lock_ok().remove(id) else {
             return;
         };
         session.child.terminate();
@@ -298,8 +380,7 @@ impl FfmpegSessionManager {
     pub fn kill_idle_siblings(&self, prefix: &str, keep: &str) {
         let stale: Vec<String> = self
             .sessions
-            .lock()
-            .unwrap()
+            .lock_ok()
             .values()
             .filter(|s| s.id != keep && s.id.starts_with(prefix))
             .filter(|s| s.idle_for() >= Duration::from_secs(30))
@@ -312,7 +393,7 @@ impl FfmpegSessionManager {
     }
 
     pub fn kill_all(&self) {
-        let ids: Vec<String> = self.sessions.lock().unwrap().keys().cloned().collect();
+        let ids: Vec<String> = self.sessions.lock_ok().keys().cloned().collect();
         println!("[FFmpegManager] Killing {} session(s)", ids.len());
         for id in ids {
             self.kill_session(&id);
@@ -320,8 +401,7 @@ impl FfmpegSessionManager {
     }
 
     fn reap(&self) {
-        let sessions: Vec<Arc<FfmpegSession>> =
-            self.sessions.lock().unwrap().values().cloned().collect();
+        let sessions: Vec<Arc<FfmpegSession>> = self.sessions.lock_ok().values().cloned().collect();
         for session in sessions {
             let timeout = if session.is_live {
                 LIVE_IDLE_TIMEOUT
@@ -363,5 +443,50 @@ impl FfmpegSessionManager {
             // Jamais rien produit : délai compté depuis le démarrage.
             Err(_) => session.started_at.elapsed() > LIVE_STALL_TIMEOUT,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn s(id: &str, idle_s: u64, size: u64) -> (String, Duration, u64) {
+        (id.to_string(), Duration::from_secs(idle_s), size)
+    }
+
+    #[test]
+    fn sous_la_limite_rien_n_est_purge() {
+        assert!(sessions_to_purge(&[s("a", 900, 10)], 10, 100).is_empty());
+    }
+
+    #[test]
+    fn les_plus_inactives_partent_d_abord_jusqu_a_passer_sous_la_limite() {
+        let sessions = [
+            s("recente", 40, 50),
+            s("ancienne", 800, 50),
+            s("milieu", 300, 50),
+        ];
+        assert_eq!(sessions_to_purge(&sessions, 150, 100), vec!["ancienne"]);
+        assert_eq!(
+            sessions_to_purge(&sessions, 150, 40),
+            vec!["ancienne", "milieu", "recente"]
+        );
+    }
+
+    #[test]
+    fn une_session_regardee_n_est_jamais_purgee() {
+        let sessions = [s("regardee", 5, 500), s("ancienne", 100, 10)];
+        assert_eq!(sessions_to_purge(&sessions, 510, 100), vec!["ancienne"]);
+    }
+
+    #[test]
+    fn taille_d_un_dossier_recursive() {
+        let dir = std::env::temp_dir().join(format!("xf-size-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(dir.join("a/b")).unwrap();
+        std::fs::write(dir.join("x.ts"), vec![0u8; 100]).unwrap();
+        std::fs::write(dir.join("a/b/y.ts"), vec![0u8; 50]).unwrap();
+        assert_eq!(dir_size(&dir), 150);
+        assert_eq!(dir_size(&dir.join("absent")), 0);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

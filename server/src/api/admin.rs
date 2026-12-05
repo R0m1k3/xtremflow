@@ -48,19 +48,20 @@ pub async fn probe_upstream(
     playlist: &PlaylistConfig,
     stream_id: &str,
 ) -> Value {
-    let base = format!(
-        "{}/live/{}/{}/{stream_id}",
-        playlist.dns, playlist.username, playlist.password
-    );
-    let ts = match reqwest::Url::parse(&format!("{base}.ts")) {
-        Ok(url) => probe_stream(client, url).await,
-        Err(_) => json!({"error": "FormatException", "afterMs": 0}),
+    let media = |ext: &str| {
+        playlist
+            .media_url("live", &format!("{stream_id}.{ext}"))
+            .and_then(|u| reqwest::Url::parse(&u).ok())
+    };
+    let ts = match media("ts") {
+        Some(url) => probe_stream(client, url).await,
+        None => json!({"error": "FormatException", "afterMs": 0}),
     };
     // Laisser le panneau libérer la connexion (comptes à une connexion).
     tokio::time::sleep(Duration::from_secs(2)).await;
-    let hls = match reqwest::Url::parse(&format!("{base}.m3u8")) {
-        Ok(url) => probe_hls(client, url).await,
-        Err(_) => json!({"error": "FormatException", "afterMs": 0}),
+    let hls = match media("m3u8") {
+        Some(url) => probe_hls(client, url).await,
+        None => json!({"error": "FormatException", "afterMs": 0}),
     };
     json!({"stream": stream_id, "ts": ts, "m3u8": hls})
 }

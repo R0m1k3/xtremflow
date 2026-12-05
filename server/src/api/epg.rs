@@ -11,6 +11,7 @@ use crate::dart_time::{DartDateTime, utc_iso};
 use crate::http::{self, Resp};
 use crate::models::PlaylistConfig;
 use crate::services::xmltv::{XmltvConfig, XmltvEpgService};
+use crate::util::LockExt;
 use crate::util::b64;
 use crate::util::log_redactor::redact_url;
 use chrono::{TimeZone, Utc};
@@ -61,13 +62,14 @@ pub struct EpgApi {
 /// de toutes les chaînes en une requête, réutilisée pendant des heures.
 pub fn default_panel_xmltv(client: reqwest::Client) -> PanelXmltvBuilder {
     Arc::new(move |playlist: &PlaylistConfig| {
-        let enc = |s: &str| url::form_urlencoded::byte_serialize(s.as_bytes()).collect::<String>();
-        let mut config = XmltvConfig::new(vec![format!(
-            "{}/xmltv.php?username={}&password={}",
-            playlist.dns,
-            enc(&playlist.username),
-            enc(&playlist.password)
-        )]);
+        // Adresse refusée : aucune source, le guide du panneau reste vide.
+        let mut config = XmltvConfig::new(
+            playlist
+                .api_url("xmltv.php", &[])
+                .map(String::from)
+                .into_iter()
+                .collect(),
+        );
         config.refresh_interval = Duration::from_secs(3 * 3600);
         // Guide facultatif : pas plusieurs minutes d'attente sur un panneau lent.
         config.download_timeout = Duration::from_secs(90);
@@ -265,7 +267,7 @@ impl EpgApi {
         };
 
         let cache_key = format!("{}|{}|{channel_id}", playlist.dns, playlist.username);
-        if let Some((data, expires)) = self.inner.cache.lock().unwrap().get(&cache_key)
+        if let Some((data, expires)) = self.inner.cache.lock_ok().get(&cache_key)
             && Instant::now() < *expires
         {
             return http::with_headers(
@@ -282,8 +284,7 @@ impl EpgApi {
         let ttl = Duration::from_secs(if found { 30 * 60 } else { 5 * 60 });
         self.inner
             .cache
-            .lock()
-            .unwrap()
+            .lock_ok()
             .insert(cache_key, (body.clone(), Instant::now() + ttl));
 
         http::with_headers(
@@ -363,8 +364,7 @@ impl EpgApi {
         let service = self
             .inner
             .panel_xmltv
-            .lock()
-            .unwrap()
+            .lock_ok()
             .entry(key)
             .or_insert_with(|| Arc::new((self.inner.panel_builder)(playlist)))
             .clone();
@@ -406,12 +406,14 @@ impl EpgApi {
         // universelle. `get_epg` manque sur beaucoup de panneaux, qui
         // renvoient alors le payload d'authentification.
         for action in ["get_simple_data_table", "get_short_epg"] {
-            let url = format!(
-                "{}/player_api.php?username={}&password={}&action={action}&stream_id={channel_id}",
-                playlist.dns, playlist.username, playlist.password
-            );
+            let Some(url) = playlist.api_url(
+                "player_api.php",
+                &[("action", action), ("stream_id", channel_id)],
+            ) else {
+                return Vec::new();
+            };
             let fetch = async {
-                let response = self.inner.http.get(&url).send().await?;
+                let response = self.inner.http.get(url).send().await?;
                 let status = response.status().as_u16();
                 Ok::<_, reqwest::Error>((status, response.bytes().await?))
             };
@@ -457,13 +459,13 @@ impl EpgApi {
     /// demande le guide de 30 chaînes d'un coup (7 Mo de table en prod).
     async fn channel_map_for(&self, playlist: &PlaylistConfig) -> Arc<ChannelMap> {
         let key = format!("{}|{}", playlist.dns, playlist.username);
-        if let Some(map) = self.inner.channel_maps.lock().unwrap().get(&key)
+        if let Some(map) = self.inner.channel_maps.lock_ok().get(&key)
             && map.expires_at.is_some_and(|e| Instant::now() < e)
         {
             return map.clone();
         }
         let shared = {
-            let mut in_flight = self.inner.channel_maps_in_flight.lock().unwrap();
+            let mut in_flight = self.inner.channel_maps_in_flight.lock_ok();
             match in_flight.get(&key) {
                 Some(f) => f.clone(),
                 None => {
@@ -476,14 +478,9 @@ impl EpgApi {
                         let map = Arc::new(load_channel_map(&inner.http, &playlist).await);
                         inner
                             .channel_maps
-                            .lock()
-                            .unwrap()
+                            .lock_ok()
                             .insert(task_key.clone(), map.clone());
-                        inner
-                            .channel_maps_in_flight
-                            .lock()
-                            .unwrap()
-                            .remove(&task_key);
+                        inner.channel_maps_in_flight.lock_ok().remove(&task_key);
                         map
                     });
                     let f = async move { handle.await.unwrap_or_default() }
@@ -499,12 +496,11 @@ impl EpgApi {
 }
 
 async fn load_channel_map(client: &reqwest::Client, playlist: &PlaylistConfig) -> ChannelMap {
-    let url = format!(
-        "{}/player_api.php?username={}&password={}&action=get_live_streams",
-        playlist.dns, playlist.username, playlist.password
-    );
+    let Some(url) = playlist.api_url("player_api.php", &[("action", "get_live_streams")]) else {
+        return ChannelMap::default();
+    };
     let fetch = async {
-        let response = client.get(&url).send().await?;
+        let response = client.get(url).send().await?;
         let status = response.status().as_u16();
         Ok::<_, reqwest::Error>((status, response.bytes().await?))
     };
@@ -554,11 +550,10 @@ async fn load_categories(
     client: &reqwest::Client,
     playlist: &PlaylistConfig,
 ) -> HashMap<String, String> {
-    let url = format!(
-        "{}/player_api.php?username={}&password={}&action=get_live_categories",
-        playlist.dns, playlist.username, playlist.password
-    );
-    let fetch = async { client.get(&url).send().await?.bytes().await };
+    let Some(url) = playlist.api_url("player_api.php", &[("action", "get_live_categories")]) else {
+        return HashMap::new();
+    };
+    let fetch = async { client.get(url).send().await?.bytes().await };
     match tokio::time::timeout(Duration::from_secs(30), fetch).await {
         Ok(Ok(body)) => parse_categories(&body),
         Ok(Err(e)) => {
@@ -701,7 +696,7 @@ mod tests {
                 return (200, dump("France2.fr", "FRANCE 2", now - chrono::Duration::minutes(5), now + chrono::Duration::minutes(25)));
             }
             let action = q.get("action").cloned().unwrap_or_default();
-            a.lock().unwrap().push(action.clone());
+            a.lock_ok().push(action.clone());
             if action == "get_live_streams" {
                 return (200, json!([{"stream_id": 845452, "name": "FRANCE 2", "epg_channel_id": "France2.fr"}]).to_string());
             }
@@ -718,7 +713,7 @@ mod tests {
         // Table des chaînes + catégories, une fois par compte : aucun appel
         // par chaîne.
         assert_eq!(
-            *actions.lock().unwrap(),
+            *actions.lock_ok(),
             vec!["get_live_streams", "get_live_categories"]
         );
     }
@@ -813,7 +808,7 @@ mod tests {
                 return (200, "<tv></tv>".into());
             }
             let action = q.get("action").cloned().unwrap_or_default();
-            a.lock().unwrap().push(action.clone());
+            a.lock_ok().push(action.clone());
             if action == "get_live_streams" {
                 return (
                     200,
@@ -828,8 +823,7 @@ mod tests {
         assert_eq!(resp.headers()["x-epg-source"], "xmltv");
         assert!(
             !actions
-                .lock()
-                .unwrap()
+                .lock_ok()
                 .contains(&"get_simple_data_table".to_string())
         );
     }

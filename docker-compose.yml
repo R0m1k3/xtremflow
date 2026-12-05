@@ -23,6 +23,11 @@ services:
       - ALLOWED_ORIGIN=${ALLOWED_ORIGIN:-}
       # Nombre max d'enregistrements TV simultanés (FFmpeg -c copy, peu de CPU)
       - MAX_CONCURRENT_RECORDINGS=${MAX_CONCURRENT_RECORDINGS:-2}
+      # Plafonds de lecture : FFmpeg de streaming simultanés par utilisateur
+      # (le plus ancien est fermé au-delà ; 0 = sans limite) et taille du
+      # dossier HLS temporaire en Mo (sessions inactives purgées au-delà).
+      - MAX_STREAMS_PER_USER=${MAX_STREAMS_PER_USER:-4}
+      - HLS_TMP_MAX_MB=${HLS_TMP_MAX_MB:-4096}
       # Source XMLTV de repli, interrogée uniquement quand le panneau ne rend
       # aucun programme couvrant l'instant présent. Vider la variable coupe
       # tout appel sortant : l'EPG se limite alors au panneau de l'abonné.
@@ -43,6 +48,9 @@ services:
       # par des virgules. Vide = adresses privées toujours refusées.
       - PROXY_ALLOW_PRIVATE_HOSTS=${PROXY_ALLOW_PRIVATE_HOSTS:-}
     restart: unless-stopped
+    # Arrêt propre : le serveur attend la fin réelle de ses FFmpeg (jusqu'à
+    # ~20 s) et clôt les enregistrements en cours ; docker coupe sinon à 10 s.
+    stop_grace_period: 30s
 
 volumes:
   xtremflow-data:

@@ -5,6 +5,7 @@
 //! supprimés aveuglément.
 
 use crate::dart_time::now_local_iso;
+use crate::util::LockExt;
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -37,7 +38,7 @@ impl CleanupService {
                 }
             }
         }
-        self.targets.lock().unwrap().push(path);
+        self.targets.lock_ok().push(path);
         println!("CleanupService: Monitoring {dir}");
     }
 
@@ -57,7 +58,7 @@ impl CleanupService {
     /// Purge manuelle (aussi exposée via /api/admin/purge).
     pub async fn run_cleanup(&self) -> Value {
         println!("CleanupService: Running cleanup task...");
-        let targets = self.targets.lock().unwrap().clone();
+        let targets = self.targets.lock_ok().clone();
         let max_age = self.max_age;
         let (deleted, freed, errors) = tokio::task::spawn_blocking(move || {
             let mut deleted = 0u64;

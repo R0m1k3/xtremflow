@@ -93,11 +93,26 @@ async fn login(state: &SharedState, req: &Req) -> Resp {
         &mut resp,
         "set-cookie",
         &format!(
-            "session={}; HttpOnly; SameSite=Lax; Path=/; Max-Age={max_age}",
-            session.token
+            "session={}; HttpOnly; SameSite=Lax; Path=/; Max-Age={max_age}{}",
+            session.token,
+            secure_attribute(req)
         ),
     );
     resp
+}
+
+/// `; Secure` quand le visiteur est arrivé en HTTPS (reverse proxy) : le
+/// cookie ne repart alors jamais en clair. Rien en HTTP direct (réseau
+/// local), où un cookie `Secure` ne serait pas renvoyé du tout.
+fn secure_attribute(req: &Req) -> &'static str {
+    let https = req.header("x-forwarded-proto").is_some_and(|p| {
+        p.split(',')
+            .next()
+            .unwrap_or("")
+            .trim()
+            .eq_ignore_ascii_case("https")
+    });
+    if https { "; Secure" } else { "" }
 }
 
 fn logout(state: &SharedState, req: &Req) -> Resp {
@@ -218,7 +233,17 @@ async fn update_password(state: &SharedState, req: &Req, id: &str) -> Resp {
         Ok(Err(e)) => return error_json(500, e),
         Err(e) => return error_json(500, e.to_string()),
     };
+    // 400 et non 404 : un 404 passe la main aux étages suivants du serveur.
+    if state.db.find_user_by_id(id).is_none() {
+        return error_json(400, "User not found");
+    }
     state.db.update_password_hash(id, &hash);
+    // L'ancien mot de passe ne doit plus rien ouvrir : sessions fermées,
+    // sauf celle de l'admin qui vient de changer le sien.
+    let own = (req.user_id.as_deref() == Some(id))
+        .then(|| extract_token(req))
+        .flatten();
+    state.db.delete_sessions_for_user(id, own.as_deref());
     json(200, &json!({"success": true}))
 }
 
@@ -230,10 +255,18 @@ fn update_user(state: &SharedState, req: &Req, id: &str) -> Resp {
         Ok(p) => p,
         Err(resp) => return resp,
     };
-    if let Some(admin) = payload.get("isAdmin").and_then(Value::as_bool)
-        && let Err(e) = state.db.update_user_admin_status(id, admin)
-    {
-        return error_json(500, e.to_string());
+    let Some(target) = state.db.find_user_by_id(id) else {
+        return error_json(400, "User not found");
+    };
+    if let Some(admin) = payload.get("isAdmin").and_then(Value::as_bool) {
+        // Le dernier administrateur le reste : sans lui, plus personne ne
+        // peut gérer les comptes.
+        if !admin && target.is_admin && state.db.count_admins() <= 1 {
+            return error_json(400, "Impossible de retirer le dernier administrateur");
+        }
+        if let Err(e) = state.db.update_user_admin_status(id, admin) {
+            return error_json(500, e.to_string());
+        }
     }
     json(200, &json!({"success": true}))
 }
@@ -275,6 +308,16 @@ pub fn playlists(state: &SharedState, req: &Req, rest: &str) -> Resp {
     }
 }
 
+/// Adresses d'une playlist, contrôlées avant écriture : elles préfixent
+/// toutes les requêtes vers le panneau et l'entrée de FFmpeg.
+fn check_playlist_addresses(server_url: &str, dns: Option<&str>) -> Result<(), String> {
+    crate::util::ssrf::check_panel_url(server_url)?;
+    if let Some(dns) = dns.filter(|d| !d.trim().is_empty()) {
+        crate::util::ssrf::check_panel_url(dns)?;
+    }
+    Ok(())
+}
+
 fn create_playlist(state: &SharedState, req: &Req, user_id: &str) -> Resp {
     let payload = match parse_object(req) {
         Ok(p) => p,
@@ -290,6 +333,9 @@ fn create_playlist(state: &SharedState, req: &Req, user_id: &str) -> Resp {
         return error_json(400, "Missing required fields");
     };
     let dns = field("dns").unwrap_or_else(|| server_url.clone());
+    if let Err(e) = check_playlist_addresses(&server_url, Some(&dns)) {
+        return error_json(400, e);
+    }
     match state
         .db
         .create_playlist(user_id, &name, &server_url, &username, &pass, Some(&dns))
@@ -320,6 +366,9 @@ fn update_playlist(state: &SharedState, req: &Req, user_id: &str, id: &str) -> R
         .filter(|p| !p.is_empty())
         .unwrap_or(existing.password.clone());
     let dns = field("dns").or(existing.dns.clone());
+    if let Err(e) = check_playlist_addresses(&server_url, dns.as_deref()) {
+        return error_json(400, e);
+    }
     match state
         .db
         .update_playlist(id, &name, &server_url, &username, &pass, dns.as_deref())
