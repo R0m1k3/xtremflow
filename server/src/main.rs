@@ -34,6 +34,8 @@ const DEFAULT_XMLTV: &str = "https://epgshare01.online/epgshare01/epg_ripper_FR1
 struct Args {
     port: u16,
     path: String,
+    /// `--healthcheck` : interroge `/api/health` d'un serveur déjà lancé.
+    healthcheck: bool,
 }
 
 /// `--port 8089` / `-p 8089` / `--port=8089`, `--path /app/web`.
@@ -41,6 +43,7 @@ fn parse_args() -> Args {
     let mut args = Args {
         port: 8089,
         path: "/app/web".to_string(),
+        healthcheck: false,
     };
     let raw: Vec<String> = std::env::args().skip(1).collect();
     let mut i = 0;
@@ -66,6 +69,7 @@ fn parse_args() -> Args {
                     args.path = v;
                 }
             }
+            "--healthcheck" => args.healthcheck = true,
             _ => {}
         }
         i += 1;
@@ -87,9 +91,41 @@ fn http_client(redirects: reqwest::redirect::Policy) -> reqwest::Client {
         .expect("client HTTP")
 }
 
+/// Sonde de santé de Docker (`--healthcheck [--port N]`) : GET
+/// `/api/health` sur 127.0.0.1, code de sortie 0 si la réponse est 200.
+/// POURQUOI : l'image n'a pas à compter sur curl ou wget, et le port suit
+/// celui du serveur au lieu d'être écrit dans le Dockerfile.
+fn healthcheck(port: u16) -> bool {
+    use std::io::{Read, Write};
+    let timeout = Duration::from_secs(3);
+    let addr = SocketAddr::from(([127, 0, 0, 1], port));
+    let Ok(mut stream) = std::net::TcpStream::connect_timeout(&addr, timeout) else {
+        return false;
+    };
+    let _ = stream.set_read_timeout(Some(timeout));
+    let _ = stream.set_write_timeout(Some(timeout));
+    let request = format!("GET /api/health HTTP/1.0\r\nHost: 127.0.0.1:{port}\r\n\r\n");
+    if stream.write_all(request.as_bytes()).is_err() {
+        return false;
+    }
+    let mut head = [0u8; 32];
+    let mut got = 0;
+    while got < head.len() {
+        match stream.read(&mut head[got..]) {
+            Ok(0) | Err(_) => break,
+            Ok(n) => got += n,
+        }
+    }
+    String::from_utf8_lossy(&head[..got]).starts_with("HTTP/1.1 200")
+        || String::from_utf8_lossy(&head[..got]).starts_with("HTTP/1.0 200")
+}
+
 #[tokio::main]
 async fn main() {
     let args = parse_args();
+    if args.healthcheck {
+        std::process::exit(if healthcheck(args.port) { 0 } else { 1 });
+    }
     util::set_local_port(args.port);
     let web_path = args.path.clone();
 
@@ -239,16 +275,36 @@ async fn main() {
     .expect("serveur HTTP");
 }
 
+/// Plafond de l'arrêt : sous le `stop_grace_period` de 30 s des fichiers
+/// compose, après quoi Docker enverrait SIGKILL au serveur lui-même.
+const SHUTDOWN_CEILING: Duration = Duration::from_secs(20);
+
 async fn shutdown_on_signal(
     scheduler: Arc<RecordingScheduler>,
     sessions: Arc<FfmpegSessionManager>,
 ) {
     let signal = wait_for_signal().await;
     println!("[Server] {signal} reçu, arrêt en cours…");
-    scheduler.shutdown().await;
-    sessions.kill_all();
-    // Laisser SIGTERM partir vers les FFmpeg avant de sortir.
-    tokio::time::sleep(Duration::from_millis(200)).await;
+    util::process::begin_shutdown();
+    let stopped = tokio::time::timeout(SHUTDOWN_CEILING, async {
+        scheduler.shutdown().await;
+        sessions.kill_all();
+        // Tous les FFmpeg suivis, y compris les flux directs « turbo » et les
+        // captures : SIGTERM, puis attente de leur mort réelle (SIGKILL après
+        // 5 s). Sortir avant laissait des FFmpeg orphelins tenir la connexion
+        // du fournisseur au redémarrage suivant.
+        let left = util::process::terminate_all_and_wait(SHUTDOWN_CEILING).await;
+        if left > 0 {
+            println!("[Server] {left} processus FFmpeg encore vivants à la sortie");
+        }
+    })
+    .await;
+    if stopped.is_err() {
+        println!(
+            "[Server] Arrêt interrompu après {} s",
+            SHUTDOWN_CEILING.as_secs()
+        );
+    }
     std::process::exit(0);
 }
 

@@ -6,6 +6,7 @@
 //! repli, le lecteur recevait un 502, relançait… et retombait sur le même
 //! GPU saturé : le flux restait illisible tant que la carte était pleine.
 
+use crate::util::LockExt;
 use regex::Regex;
 use std::sync::{LazyLock, Mutex};
 use std::time::{Duration, Instant};
@@ -49,7 +50,7 @@ impl GpuHealth {
     }
 
     pub fn available_at(&self, now: Instant) -> bool {
-        match *self.unavailable_until.lock().unwrap() {
+        match *self.unavailable_until.lock_ok() {
             None => true,
             Some(until) => now >= until,
         }
@@ -60,7 +61,7 @@ impl GpuHealth {
     }
 
     pub fn mark_failed_at(&self, now: Instant) {
-        *self.unavailable_until.lock().unwrap() = Some(now + self.cooldown);
+        *self.unavailable_until.lock_ok() = Some(now + self.cooldown);
     }
 }
 

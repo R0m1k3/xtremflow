@@ -2,6 +2,7 @@ pub mod account;
 pub mod admin;
 pub mod auto_rules;
 pub mod epg;
+pub mod health;
 pub mod logo;
 pub mod player_log;
 pub mod proxy;

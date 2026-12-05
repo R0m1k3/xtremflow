@@ -10,6 +10,7 @@ use crate::models::PlaylistConfig;
 use crate::services::ffmpeg_sessions::{FfmpegSession, FfmpegSessionManager};
 use crate::services::gpu_fallback::{GpuHealth, is_gpu_failure};
 use crate::services::upstream_slots::{AccountLimits, UpstreamSlots, account_key_of};
+use crate::services::user_streams::UserStreams;
 use crate::state::AppState;
 use crate::util::log_redactor::redact_url;
 use crate::util::media_probe;
@@ -48,6 +49,8 @@ pub struct Streaming {
     limits: AccountLimits,
     /// Numérote les flux `turbo.ts` (un FFmpeg par requête).
     turbo_counter: AtomicU64,
+    /// Plafond de FFmpeg de streaming par utilisateur.
+    user_streams: Arc<UserStreams>,
 }
 
 struct Attempt {
@@ -437,20 +440,62 @@ impl Streaming {
             slots: Arc::new(UpstreamSlots::new()),
             limits: AccountLimits::from_panel(panel_client),
             turbo_counter: AtomicU64::new(0),
+            user_streams: Arc::new(UserStreams::from_env()),
         }
+    }
+
+    /// Plafond par utilisateur : ferme ses plus anciens flux si [id] porterait
+    /// leur nombre au-delà de `MAX_STREAMS_PER_USER`.
+    fn make_room_for_user(&self, owner: Option<&str>, id: &str) {
+        let Some(user) = owner else { return };
+        let closed = self.user_streams.make_room(user, id);
+        if !closed.is_empty() {
+            println!(
+                "[Streams] {id} : plafond par utilisateur atteint, {} fermé(s)",
+                closed.join(", ")
+            );
+        }
+    }
+
+    /// Inscrit [child] au plafond de [owner] jusqu'à sa mort. [release] ferme
+    /// le flux quand un plus récent prend sa place.
+    fn track_user_stream(
+        &self,
+        owner: Option<&str>,
+        id: &str,
+        child: ManagedChild,
+        release: Box<dyn Fn() + Send + Sync>,
+    ) {
+        let Some(user) = owner else { return };
+        let token = self.user_streams.register(user, id, release);
+        let streams = self.user_streams.clone();
+        let (user, id) = (user.to_string(), id.to_string());
+        tokio::spawn(async move {
+            child.wait().await;
+            streams.unregister(&user, &id, token);
+        });
     }
 
     /// Fait de la place chez le fournisseur avant d'ouvrir la connexion [id].
     async fn claim_upstream(&self, playlist: &PlaylistConfig, id: &str) {
+        let account = account_key_of(playlist);
         let max = self.limits.max_for(playlist);
-        let freed = self.slots.make_room(&account_key_of(playlist), max, id);
-        if freed.is_empty() {
+        let freed = self.slots.make_room(&account, max, id);
+        if !freed.is_empty() {
+            println!(
+                "[Upstream] {id} : {} coupé(s) (quota fournisseur : {max} connexion(s))",
+                freed.join(", ")
+            );
+        }
+        // Attendre la mort réelle de FFmpeg (SIGTERM puis SIGKILL après 5 s) :
+        // le créneau n'est libre chez le fournisseur qu'à ce moment.
+        let waited = self
+            .slots
+            .wait_released(&account, id, Duration::from_secs(15))
+            .await;
+        if freed.is_empty() && !waited {
             return;
         }
-        println!(
-            "[Upstream] {id} : {} coupé(s) (quota fournisseur : {max} connexion(s))",
-            freed.join(", ")
-        );
         // Laisser le panneau constater la fermeture : rouvrir aussitôt se
         // fait refuser sur les comptes à une seule connexion.
         tokio::time::sleep(Duration::from_secs(1)).await;
@@ -496,8 +541,13 @@ impl Streaming {
         args: &[String],
         min_segments: usize,
         upstream: Option<&PlaylistConfig>,
+        owner: Option<&str>,
     ) -> Attempt {
         let starting = self.sessions.needs_start(id, is_live);
+        if starting {
+            self.make_room_for_user(owner, id);
+            self.sessions.enforce_size_limit();
+        }
         if let (Some(playlist), true) = (upstream, starting) {
             self.claim_upstream(playlist, id).await;
         }
@@ -515,6 +565,16 @@ impl Streaming {
                 };
             }
         };
+        if starting {
+            let sessions = self.sessions.clone();
+            let release_id = id.to_string();
+            self.track_user_stream(
+                owner,
+                id,
+                session.child.clone(),
+                Box::new(move || sessions.kill_session(&release_id)),
+            );
+        }
         if let (Some(playlist), true) = (upstream, starting) {
             let sessions = self.sessions.clone();
             let release_id = id.to_string();
@@ -542,6 +602,7 @@ impl Streaming {
 
     /// Comme [run_session], avec repli CPU si l'encodage GPU échoue. Le repli
     /// garde le même identifiant : le lecteur ne s'aperçoit de rien.
+    #[allow(clippy::too_many_arguments)]
     async fn run_with_gpu_fallback(
         &self,
         id: &str,
@@ -550,10 +611,11 @@ impl Streaming {
         build_args: impl Fn(bool) -> Vec<String>,
         min_segments: usize,
         upstream: Option<&PlaylistConfig>,
+        owner: Option<&str>,
     ) -> Attempt {
         let gpu = want_gpu && self.gpu_health.available();
         let mut attempt = self
-            .run_session(id, is_live, &build_args(gpu), min_segments, upstream)
+            .run_session(id, is_live, &build_args(gpu), min_segments, upstream, owner)
             .await;
         if !attempt.ready && gpu && is_gpu_failure(attempt.error.as_deref()) {
             self.gpu_health.mark_failed();
@@ -563,7 +625,14 @@ impl Streaming {
             );
             self.sessions.kill_session(id);
             attempt = self
-                .run_session(id, is_live, &build_args(false), min_segments, upstream)
+                .run_session(
+                    id,
+                    is_live,
+                    &build_args(false),
+                    min_segments,
+                    upstream,
+                    owner,
+                )
                 .await;
         }
         attempt
@@ -730,6 +799,7 @@ impl Streaming {
                 build,
                 1,
                 Some(&playlist),
+                req.user_id.as_deref(),
             )
             .await;
         self.serve_session_playlist(
@@ -765,6 +835,7 @@ impl Streaming {
         let preview = req.query_param("preview").as_deref() == Some("1");
         let (upstream_id, yieldable) = turbo_slot(stream_id, n, preview);
         println!("[Live Turbo] {upstream_id}: {}", redact_url(&target));
+        self.make_room_for_user(req.user_id.as_deref(), &upstream_id);
         self.claim_upstream(&playlist, &upstream_id).await;
 
         let mut args = strings(&[
@@ -847,6 +918,13 @@ impl Streaming {
         let last_delivered = Arc::new(AtomicU64::new(0));
         let ld = last_delivered.clone();
         let release_process = process.clone();
+        let release_user = process.clone();
+        self.track_user_stream(
+            req.user_id.as_deref(),
+            &upstream_id,
+            process.clone(),
+            Box::new(move || release_user.terminate()),
+        );
         self.register_upstream(
             &playlist,
             &upstream_id,
@@ -1158,6 +1236,7 @@ impl Streaming {
                 build,
                 1,
                 Some(&playlist),
+                req.user_id.as_deref(),
             )
             .await;
         self.serve_session_playlist(
@@ -1366,8 +1445,15 @@ impl Streaming {
             let use_gpu = state.db.is_nvidia_gpu_enabled();
             async move {
                 if copy_video {
-                    self.run_session(&session_id, false, &build(true, false), 3, None)
-                        .await
+                    self.run_session(
+                        &session_id,
+                        false,
+                        &build(true, false),
+                        3,
+                        None,
+                        req.user_id.as_deref(),
+                    )
+                    .await
                 } else {
                     self.run_with_gpu_fallback(
                         &session_id,
@@ -1376,6 +1462,7 @@ impl Streaming {
                         |gpu| build(false, gpu),
                         3,
                         None,
+                        req.user_id.as_deref(),
                     )
                     .await
                 }

@@ -4,6 +4,7 @@
 use crate::http::{self, Req, Resp};
 use crate::models::PlaylistConfig;
 use crate::state::AppState;
+use crate::util::LockExt;
 use crate::util::log_redactor::redact_url;
 use crate::util::ssrf;
 use axum::body::Body;
@@ -64,7 +65,7 @@ impl AssetFailureCache {
 
     fn is_down_at(&self, host: &str, now: Instant) -> bool {
         let key = host.to_lowercase();
-        let mut down = self.down_until.lock().unwrap();
+        let mut down = self.down_until.lock_ok();
         let Some(until) = down.get(&key).copied() else {
             return false;
         };
@@ -73,7 +74,7 @@ impl AssetFailureCache {
         }
         // Coupure expirée : ardoise vierge pour laisser une vraie chance.
         down.remove(&key);
-        self.failures.lock().unwrap().remove(&key);
+        self.failures.lock_ok().remove(&key);
         false
     }
 
@@ -84,20 +85,20 @@ impl AssetFailureCache {
     fn record_failure_at(&self, host: &str, now: Instant) {
         let key = host.to_lowercase();
         let count = {
-            let mut failures = self.failures.lock().unwrap();
+            let mut failures = self.failures.lock_ok();
             let count = failures.entry(key.clone()).or_insert(0);
             *count += 1;
             *count
         };
         if count >= self.threshold {
-            self.down_until.lock().unwrap().insert(key, now + self.ttl);
+            self.down_until.lock_ok().insert(key, now + self.ttl);
         }
     }
 
     pub fn record_success(&self, host: &str) {
         let key = host.to_lowercase();
-        self.failures.lock().unwrap().remove(&key);
-        self.down_until.lock().unwrap().remove(&key);
+        self.failures.lock_ok().remove(&key);
+        self.down_until.lock_ok().remove(&key);
     }
 }
 
@@ -195,13 +196,13 @@ impl ProxyHandler {
             .or_else(|| req.header("x-playlist-id").map(str::to_string))
             .unwrap_or_default();
         let key = format!("{}\u{0}{requested}", req.user_id.as_deref().unwrap_or(""));
-        if let Some((playlist, expiry)) = self.playlist_cache.lock().unwrap().get(&key)
+        if let Some((playlist, expiry)) = self.playlist_cache.lock_ok().get(&key)
             && Instant::now() < *expiry
         {
             return Some(playlist.clone());
         }
         let playlist = state.get_playlist(req)?;
-        self.playlist_cache.lock().unwrap().insert(
+        self.playlist_cache.lock_ok().insert(
             key,
             (playlist.clone(), Instant::now() + Duration::from_secs(300)),
         );
@@ -345,7 +346,8 @@ impl ProxyHandler {
             }
         }
 
-        println!("[Proxy] Forwarding to: {}", redact_url(target.as_str()));
+        // Pas de ligne par requête : le journal d'accès la porte déjà, et
+        // une grille de chaînes en proxifie des centaines (logos).
         let method = if req.method == axum::http::Method::HEAD {
             reqwest::Method::HEAD
         } else {

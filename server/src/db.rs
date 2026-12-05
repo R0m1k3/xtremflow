@@ -198,6 +198,13 @@ impl AppDatabase {
         Ok(db)
     }
 
+    /// Requête triviale : la base répond-elle ? (sonde de santé)
+    pub fn ping(&self) -> bool {
+        self.lock()
+            .query_row("SELECT 1", [], |row| row.get::<_, i64>(0))
+            .is_ok_and(|v| v == 1)
+    }
+
     fn lock(&self) -> std::sync::MutexGuard<'_, Connection> {
         self.conn.lock().unwrap_or_else(|e| e.into_inner())
     }

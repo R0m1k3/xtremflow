@@ -16,9 +16,16 @@
 //! compte à une connexion se coupaient sinon en boucle (constaté en prod).
 //! Le second lecteur est refusé par le panneau et le premier continue.
 //!
+//! Un créneau n'est rendu que quand le processus est réellement mort
+//! (`unregister`, appelé à la fin de FFmpeg) : SIGTERM n'est qu'une demande,
+//! et un FFmpeg qui tarde à finir garde sa connexion chez le fournisseur.
+//! `make_room` marque donc les créneaux « en libération » sans les retirer,
+//! et `wait_released` attend leur fin réelle avant d'ouvrir la suivante.
+//!
 //! Les enregistrements n'y sont pas inscrits : ils ne sont jamais coupés.
 
 use crate::models::PlaylistConfig;
+use crate::util::LockExt;
 use futures::future::BoxFuture;
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
@@ -32,8 +39,10 @@ struct Slot {
     account: String,
     /// Ordre d'inscription : les plus anciennes connexions partent d'abord.
     since: u64,
-    release: Release,
+    release: Arc<dyn Fn() + Send + Sync>,
     is_active: Option<IsActive>,
+    /// Coupure demandée, processus pas encore terminé.
+    releasing: bool,
 }
 
 impl Slot {
@@ -71,7 +80,7 @@ impl UpstreamSlots {
         release: Release,
         is_active: Option<IsActive>,
     ) -> u64 {
-        let mut inner = self.inner.lock().unwrap();
+        let mut inner = self.inner.lock_ok();
         inner.next += 1;
         let token = inner.next;
         inner.slots.insert(
@@ -80,15 +89,16 @@ impl UpstreamSlots {
                 token,
                 account: account.to_string(),
                 since: token,
-                release,
+                release: Arc::from(release),
                 is_active,
+                releasing: false,
             },
         );
         token
     }
 
     pub fn unregister(&self, id: &str, token: Option<u64>) {
-        let mut inner = self.inner.lock().unwrap();
+        let mut inner = self.inner.lock_ok();
         let Some(slot) = inner.slots.get(id) else {
             return;
         };
@@ -101,16 +111,19 @@ impl UpstreamSlots {
     #[cfg_attr(not(test), allow(dead_code))]
     pub fn count_for(&self, account: &str) -> usize {
         self.inner
-            .lock()
-            .unwrap()
+            .lock_ok()
             .slots
             .values()
             .filter(|s| s.account == account)
             .count()
     }
 
-    /// Libère assez de connexions de [account] pour qu'une nouvelle tienne
-    /// sous [max]. [keep] (la session demandée) n'est jamais coupée.
+    /// Demande la coupure d'assez de connexions de [account] pour qu'une
+    /// nouvelle tienne sous [max]. [keep] (la session demandée) n'est jamais
+    /// coupée. Renvoie les identifiants dont la coupure vient d'être demandée.
+    ///
+    /// Les créneaux restent inscrits jusqu'à la fin réelle du processus
+    /// (voir [wait_released]) ; ceux déjà en libération comptent encore.
     ///
     /// [max] <= 0 = quota inconnu : on ne coupe rien plutôt que de risquer
     /// d'interrompre un autre spectateur.
@@ -118,8 +131,8 @@ impl UpstreamSlots {
         if max <= 0 {
             return Vec::new();
         }
-        let released: Vec<(String, Release)> = {
-            let mut inner = self.inner.lock().unwrap();
+        let released: Vec<(String, Arc<dyn Fn() + Send + Sync>)> = {
+            let mut inner = self.inner.lock_ok();
             let others: Vec<&String> = inner
                 .slots
                 .iter()
@@ -132,24 +145,53 @@ impl UpstreamSlots {
             }
             let mut orphans: Vec<(String, u64)> = others
                 .into_iter()
-                .filter(|id| !inner.slots[*id].active())
+                .filter(|id| !inner.slots[*id].active() && !inner.slots[*id].releasing)
                 .map(|id| (id.clone(), inner.slots[id].since))
                 .collect();
             orphans.sort_by_key(|(_, since)| *since);
-            orphans
+            let chosen: Vec<String> = orphans
                 .into_iter()
                 .take(excess as usize)
-                .filter_map(|(id, _)| inner.slots.remove(&id).map(|s| (id, s.release)))
+                .map(|(id, _)| id)
+                .collect();
+            chosen
+                .into_iter()
+                .filter_map(|id| {
+                    let slot = inner.slots.get_mut(&id)?;
+                    slot.releasing = true;
+                    Some((id, slot.release.clone()))
+                })
                 .collect()
         };
         // Coupures hors du verrou : un `release` peut toucher d'autres registres.
         released
             .into_iter()
             .map(|(id, release)| {
-                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(&release));
+                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| release()));
                 id
             })
             .collect()
+    }
+
+    /// Attend (au plus [max]) que plus aucune connexion de [account], hors
+    /// [keep], ne soit en cours de libération, c'est-à-dire que ses processus
+    /// soient réellement morts. Renvoie vrai s'il a fallu attendre.
+    pub async fn wait_released(&self, account: &str, keep: &str, max: Duration) -> bool {
+        let pending = || {
+            self.inner
+                .lock_ok()
+                .slots
+                .iter()
+                .any(|(id, s)| s.account == account && id.as_str() != keep && s.releasing)
+        };
+        if !pending() {
+            return false;
+        }
+        let deadline = Instant::now() + max;
+        while pending() && Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        true
     }
 }
 
@@ -230,7 +272,7 @@ impl AccountLimits {
 
     pub fn max_for(&self, p: &PlaylistConfig) -> i64 {
         let key = account_key_of(p);
-        let cached = self.cache.lock().unwrap().get(&key).copied();
+        let cached = self.cache.lock_ok().get(&key).copied();
         if cached.is_none_or(|(_, at)| at.elapsed() >= self.ttl) {
             self.refresh(key, p.clone());
         }
@@ -238,7 +280,7 @@ impl AccountLimits {
     }
 
     fn refresh(&self, key: String, p: PlaylistConfig) {
-        if !self.refreshing.lock().unwrap().insert(key.clone()) {
+        if !self.refreshing.lock_ok().insert(key.clone()) {
             return; // une seule lecture à la fois
         }
         let fetch = self.fetch.clone();
@@ -247,12 +289,9 @@ impl AccountLimits {
         tokio::spawn(async move {
             // Un échec n'est pas mis en cache : on réessaiera au prochain flux.
             if let Some(value) = fetch(p).await {
-                cache
-                    .lock()
-                    .unwrap()
-                    .insert(key.clone(), (value, Instant::now()));
+                cache.lock_ok().insert(key.clone(), (value, Instant::now()));
             }
-            refreshing.lock().unwrap().remove(&key);
+            refreshing.lock_ok().remove(&key);
         });
     }
 }
@@ -268,7 +307,7 @@ mod tests {
         let make = move |id: &str| -> Release {
             let r = r.clone();
             let id = id.to_string();
-            Box::new(move || r.lock().unwrap().push(id.clone()))
+            Box::new(move || r.lock_ok().push(id.clone()))
         };
         (released, make)
     }
@@ -282,8 +321,52 @@ mod tests {
             slots.make_room("acc", 1, "live_2_source"),
             vec!["live_1_source"]
         );
-        assert_eq!(*released.lock().unwrap(), vec!["live_1_source"]);
+        assert_eq!(*released.lock_ok(), vec!["live_1_source"]);
+        // Le créneau reste pris tant que le processus n'est pas mort.
+        assert_eq!(slots.count_for("acc"), 1);
+        slots.unregister("live_1_source", None);
         assert_eq!(slots.count_for("acc"), 0);
+    }
+
+    #[tokio::test]
+    async fn le_creneau_n_est_rendu_qu_a_la_mort_du_processus() {
+        let slots = Arc::new(UpstreamSlots::new());
+        slots.register("old", "acc", Box::new(|| {}), None);
+        assert_eq!(slots.make_room("acc", 1, "new"), vec!["old"]);
+        // Une seconde demande ne recoupe pas, mais compte le créneau.
+        assert!(slots.make_room("acc", 1, "new2").is_empty());
+        let s = slots.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            s.unregister("old", None);
+        });
+        let started = Instant::now();
+        assert!(
+            slots
+                .wait_released("acc", "new", Duration::from_secs(5))
+                .await
+        );
+        assert!(started.elapsed() >= Duration::from_millis(150));
+        assert_eq!(slots.count_for("acc"), 0);
+    }
+
+    #[tokio::test]
+    async fn attente_plafonnee_si_le_processus_ne_meurt_pas() {
+        let slots = UpstreamSlots::new();
+        slots.register("old", "acc", Box::new(|| {}), None);
+        slots.make_room("acc", 1, "new");
+        let started = Instant::now();
+        assert!(
+            slots
+                .wait_released("acc", "new", Duration::from_millis(200))
+                .await
+        );
+        assert!(started.elapsed() < Duration::from_secs(2));
+        assert!(
+            !slots
+                .wait_released("autre", "new", Duration::from_secs(1))
+                .await
+        );
     }
 
     #[test]
@@ -292,7 +375,7 @@ mod tests {
         let (released, make) = collector();
         slots.register("live_1_source", "acc", make("live_1_source"), None);
         assert!(slots.make_room("acc", 1, "live_1_source").is_empty());
-        assert!(released.lock().unwrap().is_empty());
+        assert!(released.lock_ok().is_empty());
     }
 
     #[test]
@@ -303,6 +386,7 @@ mod tests {
             slots.register(id, "acc", make(id), None);
         }
         assert_eq!(slots.make_room("acc", 3, "new"), vec!["a"]);
+        slots.unregister("a", None);
         assert_eq!(slots.count_for("acc"), 2);
     }
 
@@ -330,7 +414,7 @@ mod tests {
         let (released, make) = collector();
         slots.register("watched", "acc", make("watched"), Some(Box::new(|| true)));
         assert!(slots.make_room("acc", 1, "new").is_empty());
-        assert!(released.lock().unwrap().is_empty());
+        assert!(released.lock_ok().is_empty());
         assert_eq!(slots.count_for("acc"), 1);
     }
 
@@ -341,7 +425,7 @@ mod tests {
         slots.register("watched", "acc", make("watched"), Some(Box::new(|| true)));
         slots.register("orphan", "acc", make("orphan"), None);
         assert_eq!(slots.make_room("acc", 1, "new"), vec!["orphan"]);
-        assert_eq!(*released.lock().unwrap(), vec!["orphan"]);
+        assert_eq!(*released.lock_ok(), vec!["orphan"]);
     }
 
     #[test]
@@ -366,7 +450,7 @@ mod tests {
         let (tx, rx) = tokio::sync::oneshot::channel::<Option<i64>>();
         let rx = Arc::new(Mutex::new(Some(rx)));
         let fetch: FetchLimit = Arc::new(move |_| {
-            let rx = rx.lock().unwrap().take();
+            let rx = rx.lock_ok().take();
             Box::pin(async move {
                 match rx {
                     Some(rx) => rx.await.ok().flatten(),

@@ -43,3 +43,19 @@ pub fn is_internal_url(url: &str) -> bool {
 /// Protocoles laissés à un FFmpeg qui lit une URL du réseau
 /// (`-protocol_whitelist`).
 pub const NETWORK_PROTOCOLS: &str = "http,https,tcp,tls,crypto";
+
+/// Verrous `std::sync` tolérants à l'empoisonnement.
+///
+/// POURQUOI : un `unwrap()` sur un verrou empoisonné propage la panique d'une
+/// tâche à toutes les suivantes (planificateur, sessions, base) : un seul
+/// bug éteignait tout le serveur. Les données protégées restent cohérentes
+/// pour ce code (compteurs, registres) : on reprend la main sur le verrou.
+pub trait LockExt<T> {
+    fn lock_ok(&self) -> std::sync::MutexGuard<'_, T>;
+}
+
+impl<T> LockExt<T> for std::sync::Mutex<T> {
+    fn lock_ok(&self) -> std::sync::MutexGuard<'_, T> {
+        self.lock().unwrap_or_else(|e| e.into_inner())
+    }
+}
