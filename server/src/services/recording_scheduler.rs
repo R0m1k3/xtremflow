@@ -553,11 +553,18 @@ impl RecordingScheduler {
         };
 
         // Prochains programmes de la chaîne (`limit` = nombre de programmes).
-        let url = format!(
-            "{}/player_api.php?username={}&password={}&action=get_simple_data_table&stream_id={channel_id}&type=epg&limit=48",
-            playlist.server_url, playlist.username, playlist.password
-        );
-        let request = self.http.get(&url).send();
+        let Some(url) = crate::models::PlaylistConfig::from(playlist.clone()).api_url(
+            "player_api.php",
+            &[
+                ("action", "get_simple_data_table"),
+                ("stream_id", channel_id.as_str()),
+                ("type", "epg"),
+                ("limit", "48"),
+            ],
+        ) else {
+            return Ok(());
+        };
+        let request = self.http.get(url).send();
         let response = tokio::time::timeout(Duration::from_secs(60), request)
             .await
             .map_err(|_| "TimeoutException after 0:01:00.000000".to_string())?
@@ -794,7 +801,7 @@ impl RecordingScheduler {
         let end = active.recording.end_utc();
         let url = if active.recording.stream_url.starts_with('/') {
             // Le proxy local gère le quota de connexions du fournisseur.
-            format!("http://127.0.0.1:8089{}", active.recording.stream_url)
+            crate::util::internal_url(&active.recording.stream_url)
         } else {
             active.recording.stream_url.clone()
         };

@@ -2,6 +2,19 @@
 
 ## Non publié
 
+### 🔒 Sécurité du serveur
+- **Adresse du serveur IPTV contrôlée** à l'ajout et à la modification d'une playlist : http(s) seulement, sans `#`, `?` ni identifiants, et jamais vers une adresse interne. Avant, un compte pouvait y mettre une adresse quelconque et se faire renvoyer par le serveur le contenu d'une URL du réseau local, ou faire lire un fichier à FFmpeg (`file:`, `concat:`). Une playlist déjà enregistrée avec une adresse refusée n'est plus appelée ; le journal l'indique
+- **Tous les appels sortants** (panneau, guide, logos, captures) passent par le contrôle des adresses résolues, redirections comprises. Un panneau hébergé sur le réseau local doit figurer dans `PROXY_ALLOW_PRIVATE_HOSTS`, y compris par son adresse IP, que le proxy d'images accepte désormais aussi
+- **Identifiants encodés dans les URL du panneau** : un mot de passe contenant `#`, `?`, `/` ou `&` cassait la lecture
+- **FFmpeg limité au réseau** (`-protocol_whitelist`) quand il lit une URL
+- **Proxy d'images en lecture seule** (GET/HEAD) : il relayait aussi les POST vers n'importe quel hôte. Une réponse sort toujours sous un type d'image et dans un bac à sable, ce qui empêche une fausse image en HTML d'exécuter un script avec la session du visiteur
+- **Captures du planificateur authentifiées par un jeton interne** : une requête venue de la machine elle-même passait sans session. Le paramètre `playlist` d'une adresse de flux fournie par le client est remplacé par l'IPTV du compte
+- **Sessions** : changer le mot de passe d'un compte ferme ses sessions ; cookie `Secure` derrière HTTPS ; le dernier administrateur ne peut plus perdre son statut ; les segments d'un enregistrement sont réservés à son propriétaire
+- **CORS** : les origines `localhost` ne sont plus admises qu'avec `CORS_ALLOW_LOCALHOST=1` (développement)
+- Corps de requête limité à 1 Mo (16 Mo lus avant toute authentification auparavant)
+- **Enregistrements sur un autre port** : le serveur s'appelait lui-même sur le port 8089 écrit en dur ; lancé avec un autre `--port`, aucun enregistrement ne démarrait
+- **Tests** : routes d'authentification, droits sur les playlists, proxy et jeton interne (`server.rs`, aucun test jusque-là)
+
 ### 🎬 Interface web « Salle obscure » (v1.1.0)
 - **Même charte que xtremobile** : palette graphite, un seul accent (le bleu du logo), rouge réservé à la progression du programme en cours ; police Figtree embarquée (400/500/600, plus aucune requête vers Google Fonts) ; cartes en verre sans flou ; élément focalisé en carte claire. Tous les libellés en français
 - **Barre latérale** repliée (88 px, icônes) qui se déplie au survol ou au focus clavier (240 px, libellés) : Rechercher, Direct, Films, Séries, Enregistrements, IPTV active, Réglages, Compte

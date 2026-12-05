@@ -207,6 +207,49 @@ impl From<Playlist> for PlaylistConfig {
 }
 
 impl PlaylistConfig {
+    /// Adresse du panneau, contrôlée (`util::ssrf::check_panel_url`). `None`
+    /// pour une playlist enregistrée avant ce contrôle avec une adresse
+    /// refusée : aucune requête ne part alors vers elle.
+    fn base_url(&self) -> Option<url::Url> {
+        match crate::util::ssrf::check_panel_url(&self.dns) {
+            Ok(url) => Some(url),
+            Err(e) => {
+                println!("[Playlist] {} ignorée : {e}", self.tag());
+                None
+            }
+        }
+    }
+
+    /// URL d'un média du panneau : `<base>/<kind>/<utilisateur>/<mot de
+    /// passe>/<file>`, chaque segment encodé — un mot de passe contenant
+    /// `#`, `?` ou `/` coupait l'URL en deux.
+    pub fn media_url(&self, kind: &str, file: &str) -> Option<String> {
+        let mut url = self.base_url()?;
+        url.path_segments_mut().ok()?.pop_if_empty().extend([
+            kind,
+            self.username.as_str(),
+            self.password.as_str(),
+            file,
+        ]);
+        Some(url.into())
+    }
+
+    /// URL d'un script du panneau (`player_api.php`, `xmltv.php`) avec les
+    /// identifiants puis `params` en query, encodés.
+    pub fn api_url(&self, script: &str, params: &[(&str, &str)]) -> Option<url::Url> {
+        let mut url = self.base_url()?;
+        url.path_segments_mut().ok()?.pop_if_empty().push(script);
+        {
+            let mut pairs = url.query_pairs_mut();
+            pairs.append_pair("username", &self.username);
+            pairs.append_pair("password", &self.password);
+            for (key, value) in params {
+                pairs.append_pair(key, value);
+            }
+        }
+        Some(url)
+    }
+
     /// Fragment court et sûr pour les identifiants de session et de
     /// dossier : deux IPTV peuvent avoir le même `stream_id`.
     pub fn tag(&self) -> String {
@@ -224,12 +267,27 @@ impl PlaylistConfig {
 /// `/api/live/12.ts?playlist=<id>`. La capture FFmpeg (requête locale sans
 /// utilisateur) retrouve ainsi la bonne playlist.
 pub fn stream_url_for_playlist(url: &str, playlist_id: &str) -> String {
-    if playlist_id.is_empty() || !url.starts_with("/api/") || url.contains("playlist=") {
+    if !url.starts_with("/api/") {
         return url.to_string();
     }
-    let enc: String = url::form_urlencoded::byte_serialize(playlist_id.as_bytes()).collect();
-    let sep = if url.contains('?') { '&' } else { '?' };
-    format!("{url}{sep}playlist={enc}")
+    // Un `playlist=` déjà présent vient du client : il est remplacé, jamais
+    // gardé. La capture locale s'exécute sans utilisateur, et ce paramètre
+    // lui faisait lire le flux avec l'IPTV d'un autre compte.
+    let (path, query) = url.split_once('?').unwrap_or((url, ""));
+    let mut pairs: Vec<String> = query
+        .split('&')
+        .filter(|pair| !pair.is_empty() && pair.split('=').next() != Some("playlist"))
+        .map(str::to_string)
+        .collect();
+    if !playlist_id.is_empty() {
+        let enc: String = url::form_urlencoded::byte_serialize(playlist_id.as_bytes()).collect();
+        pairs.push(format!("playlist={enc}"));
+    }
+    if pairs.is_empty() {
+        path.to_string()
+    } else {
+        format!("{path}?{}", pairs.join("&"))
+    }
 }
 
 #[cfg(test)]
@@ -248,7 +306,7 @@ mod playlist_url_tests {
         );
         assert_eq!(
             stream_url_for_playlist("/api/live/12.ts?playlist=zz", "ab"),
-            "/api/live/12.ts?playlist=zz"
+            "/api/live/12.ts?playlist=ab"
         );
         assert_eq!(
             stream_url_for_playlist("http://x/12.ts", "ab"),
@@ -258,5 +316,75 @@ mod playlist_url_tests {
             stream_url_for_playlist("/api/live/12.ts", ""),
             "/api/live/12.ts"
         );
+        // Sans playlist à imposer, celle du client est retirée quand même.
+        assert_eq!(
+            stream_url_for_playlist("/api/live/12.ts?playlist=zz&x=1", ""),
+            "/api/live/12.ts?x=1"
+        );
+    }
+
+    fn playlist(dns: &str, password: &str) -> super::PlaylistConfig {
+        super::PlaylistConfig {
+            id: "p1".into(),
+            dns: dns.into(),
+            username: "user".into(),
+            password: password.into(),
+        }
+    }
+
+    #[test]
+    fn url_de_media_encodee() {
+        assert_eq!(
+            playlist("http://panel.tld:8080", "pass")
+                .media_url("live", "12.ts")
+                .as_deref(),
+            Some("http://panel.tld:8080/live/user/pass/12.ts")
+        );
+        // Barre finale et préfixe de chemin conservés sans doublon.
+        assert_eq!(
+            playlist("http://panel.tld/x/", "pass")
+                .media_url("movie", "7.mkv")
+                .as_deref(),
+            Some("http://panel.tld/x/movie/user/pass/7.mkv")
+        );
+        assert_eq!(
+            playlist("http://panel.tld", "a#b?c/d")
+                .media_url("live", "1.ts")
+                .as_deref(),
+            Some("http://panel.tld/live/user/a%23b%3Fc%2Fd/1.ts")
+        );
+    }
+
+    #[test]
+    fn url_d_api_encodee() {
+        let url = playlist("http://panel.tld", "a&b#c")
+            .api_url("player_api.php", &[("action", "get_live_streams")])
+            .unwrap();
+        assert_eq!(
+            url.as_str(),
+            "http://panel.tld/player_api.php?username=user&password=a%26b%23c&action=get_live_streams"
+        );
+    }
+
+    #[test]
+    fn adresse_refusee_sans_url() {
+        for dns in [
+            "http://127.0.0.2:8089",
+            "http://169.254.169.254/latest#",
+            "http://panel.tld/x#",
+            "http://panel.tld/?a=1",
+            "file:///app/data/xtremflow.db",
+            "concat:a|b",
+            "http://u:p@panel.tld",
+        ] {
+            assert!(
+                playlist(dns, "p").media_url("live", "1.ts").is_none(),
+                "{dns}"
+            );
+            assert!(
+                playlist(dns, "p").api_url("player_api.php", &[]).is_none(),
+                "{dns}"
+            );
+        }
     }
 }
