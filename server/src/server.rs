@@ -102,6 +102,7 @@ pub async fn handle(state: &SharedState, req: Req) -> Resp {
 
     let mut resp = security_chain(state, req).await;
     add_security_headers(&mut resp);
+    crate::compression::mark_streams(&log_path, &mut resp);
 
     // Un segment HLS ou un logo servi sans erreur n'apporte rien au
     // diagnostic et noyait le journal (un segment toutes les 2 à 4 s par
@@ -282,12 +283,12 @@ fn authenticate(state: &SharedState, req: &Req) -> Result<Req, Resp> {
     let Some(token) = extract_token(req) else {
         return Err(http::text(401, "Unauthorized"));
     };
-    let Some(session) = state.db.find_session_by_token(&token) else {
+    let Some(auth) = state.db.authenticate_token(&token) else {
         return Err(http::text(401, "Invalid or expired session"));
     };
     let mut authed = req.clone();
-    authed.user = state.db.find_user_by_id(&session.user_id);
-    authed.user_id = Some(session.user_id);
+    authed.user = auth.user;
+    authed.user_id = Some(auth.session.user_id);
     Ok(authed)
 }
 
@@ -450,6 +451,7 @@ mod tests {
             db: db.clone(),
             web_path: dir.to_string_lossy().into_owned(),
             versioned: HashMap::new(),
+            fingerprints: HashMap::new(),
             http: http.clone(),
             http_manual: http.clone(),
             http_guarded: http.clone(),

@@ -122,6 +122,23 @@ pub struct XmltvConfig {
     /// Plafond de téléchargement d'un dump. Le guide est facultatif : mieux
     /// vaut abandonner et servir le panneau que faire attendre l'utilisateur.
     pub download_timeout: Duration,
+
+    /// Taille maximale d'un dump, à la fois téléchargé ET décompressé
+    /// (`XMLTV_MAX_MB`, 200 Mo par défaut). Au-delà la source est abandonnée
+    /// avec un message de journal : une source géante, ou une bombe gzip de
+    /// quelques Ko qui se gonfle en gigaoctets, ne doit pas faire tomber le
+    /// serveur par manque de mémoire.
+    pub max_bytes: u64,
+}
+
+/// Plafond par défaut d'un dump XMLTV, en Mo.
+const DEFAULT_XMLTV_MAX_MB: u64 = 200;
+
+fn xmltv_max_bytes(raw: Option<&str>) -> u64 {
+    raw.and_then(|v| v.trim().parse::<u64>().ok())
+        .filter(|mb| *mb > 0)
+        .unwrap_or(DEFAULT_XMLTV_MAX_MB)
+        .saturating_mul(1024 * 1024)
 }
 
 impl XmltvConfig {
@@ -139,6 +156,7 @@ impl XmltvConfig {
             horizon: Duration::from_secs(horizon * 3600),
             retry_backoff: Duration::from_secs(15 * 60),
             download_timeout: Duration::from_secs(5 * 60),
+            max_bytes: xmltv_max_bytes(std::env::var("XMLTV_MAX_MB").ok().as_deref()),
         }
     }
 }
@@ -706,7 +724,8 @@ async fn refresh(inner: &Arc<Inner>) {
 /// au moment précis où l'écran des chaînes demandait le guide.
 async fn download_and_parse(inner: &Inner, url: &str) -> Result<XmltvIndex, String> {
     let timeout = inner.config.download_timeout;
-    let body = match tokio::time::timeout(timeout, download(&inner.client, url)).await {
+    let max_bytes = inner.config.max_bytes;
+    let body = match tokio::time::timeout(timeout, download(&inner.client, url, max_bytes)).await {
         Ok(result) => result?,
         Err(_) => {
             return Err(format!(
@@ -717,18 +736,40 @@ async fn download_and_parse(inner: &Inner, url: &str) -> Result<XmltvIndex, Stri
     };
     let retention = inner.config.retention;
     let horizon = inner.config.horizon;
-    tokio::task::spawn_blocking(move || decode_and_parse(&body, retention, horizon))
+    tokio::task::spawn_blocking(move || decode_and_parse(&body, retention, horizon, max_bytes))
         .await
         .map_err(|e| e.to_string())?
 }
 
-async fn download(client: &reqwest::Client, url: &str) -> Result<bytes::Bytes, String> {
-    let response = client.get(url).send().await.map_err(|e| error_text(&e))?;
+/// Téléchargement par blocs, interrompu dès que `max_bytes` est dépassé (la
+/// taille annoncée est vérifiée d'abord, mais un serveur peut mentir).
+async fn download(
+    client: &reqwest::Client,
+    url: &str,
+    max_bytes: u64,
+) -> Result<bytes::Bytes, String> {
+    let mut response = client.get(url).send().await.map_err(|e| error_text(&e))?;
     let status = response.status().as_u16();
     if status != 200 {
         return Err(format!("HttpException: HTTP {status}"));
     }
-    response.bytes().await.map_err(|e| error_text(&e))
+    let too_big = || {
+        format!(
+            "source trop volumineuse (plafond {} Mo, XMLTV_MAX_MB), abandonnée",
+            max_bytes / (1024 * 1024)
+        )
+    };
+    if response.content_length().is_some_and(|n| n > max_bytes) {
+        return Err(too_big());
+    }
+    let mut body = Vec::new();
+    while let Some(chunk) = response.chunk().await.map_err(|e| error_text(&e))? {
+        if body.len() as u64 + chunk.len() as u64 > max_bytes {
+            return Err(too_big());
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Ok(bytes::Bytes::from(body))
 }
 
 /// Texte d'une erreur avec ses causes (reqwest cache la cause réelle —
@@ -758,15 +799,25 @@ fn decode_and_parse(
     raw: &[u8],
     retention: Duration,
     horizon: Duration,
+    max_bytes: u64,
 ) -> Result<XmltvIndex, String> {
     // Beaucoup de miroirs servent du .gz sans en-tête Content-Encoding : on
     // regarde le nombre magique plutôt que de se fier aux en-têtes.
     let inflated;
     let bytes = if raw.len() > 2 && raw[0] == 0x1f && raw[1] == 0x8b {
         let mut out = Vec::new();
+        // `take(max + 1)` : on lit un octet de plus que le plafond pour
+        // savoir qu'il est dépassé, sans jamais gonfler plus loin.
         flate2::read::MultiGzDecoder::new(raw)
+            .take(max_bytes.saturating_add(1))
             .read_to_end(&mut out)
             .map_err(|e| format!("FormatException: {e}"))?;
+        if out.len() as u64 > max_bytes {
+            return Err(format!(
+                "source trop volumineuse une fois décompressée (plafond {} Mo, XMLTV_MAX_MB), abandonnée",
+                max_bytes / (1024 * 1024)
+            ));
+        }
         inflated = out;
         &inflated[..]
     } else {
@@ -1571,6 +1622,53 @@ mod tests {
         let hits = svc.programmes_for(Some("France2.fr"), None).await;
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].title, "Journal de 20h");
+    }
+
+    #[test]
+    fn plafond_xmltv_par_defaut_et_variable() {
+        assert_eq!(xmltv_max_bytes(None), 200 * 1024 * 1024);
+        assert_eq!(xmltv_max_bytes(Some("50")), 50 * 1024 * 1024);
+        assert_eq!(xmltv_max_bytes(Some("0")), 200 * 1024 * 1024);
+        assert_eq!(xmltv_max_bytes(Some("abc")), 200 * 1024 * 1024);
+    }
+
+    #[test]
+    fn une_bombe_gzip_est_abandonnee() {
+        let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::best());
+        gz.write_all(&vec![b' '; 3 * 1024 * 1024]).unwrap();
+        let bomb = gz.finish().unwrap();
+        assert!(bomb.len() < 10_000);
+        let one_mb = 1024 * 1024;
+        let err = decode_and_parse(
+            &bomb,
+            Duration::from_secs(1),
+            Duration::from_secs(1),
+            one_mb,
+        )
+        .unwrap_err();
+        assert!(err.contains("trop volumineuse"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn une_source_trop_grosse_est_abandonnee_sans_planter() {
+        let body = bytes::Bytes::from(vec![b'x'; 2 * 1024 * 1024]);
+        let (base, _) = serve(move |_| (StatusCode::OK, body.clone())).await;
+        let err = download(
+            &reqwest::Client::new(),
+            &format!("{base}/big.xml"),
+            1024 * 1024,
+        )
+        .await
+        .unwrap_err();
+        assert!(err.contains("trop volumineuse"), "{err}");
+        let ok = download(
+            &reqwest::Client::new(),
+            &format!("{base}/big.xml"),
+            4 * 1024 * 1024,
+        )
+        .await
+        .unwrap();
+        assert_eq!(ok.len(), 2 * 1024 * 1024);
     }
 
     // --- réactivité du serveur ---

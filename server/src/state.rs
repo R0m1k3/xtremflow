@@ -19,6 +19,8 @@ pub struct AppState {
     pub web_path: String,
     /// Points d'entrée réécrits avec `?v=<empreinte>` (asset_versioning).
     pub versioned: HashMap<String, String>,
+    /// Empreinte attendue dans `?v=` par asset (cache immuable si elle colle).
+    pub fingerprints: HashMap<String, String>,
     /// Client HTTP qui suit les redirections.
     pub http: reqwest::Client,
     /// Client HTTP sans suivi des redirections (revalidées à la main).
@@ -48,10 +50,10 @@ impl AppState {
     /// du compte au lieu d'accepter n'importe quel identifiant de playlist.
     pub fn with_session_user(&self, req: &Req) -> Option<Req> {
         let token = crate::http::extract_token(req)?;
-        let session = self.db.find_session_by_token(&token)?;
+        let auth = self.db.authenticate_token(&token)?;
         let mut authed = req.clone();
-        authed.user = self.db.find_user_by_id(&session.user_id);
-        authed.user_id = Some(session.user_id);
+        authed.user = auth.user;
+        authed.user_id = Some(auth.session.user_id);
         Some(authed)
     }
 

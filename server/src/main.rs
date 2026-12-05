@@ -4,6 +4,7 @@
 #![allow(clippy::result_large_err)]
 
 mod api;
+mod compression;
 mod dart_time;
 mod db;
 mod http;
@@ -199,6 +200,7 @@ async fn main() {
     }
 
     let versioned = util::asset_versioning::build_versioned_entry_points(&web_path);
+    let fingerprints = util::asset_versioning::build_asset_fingerprints(&web_path, &versioned);
     let mut keys: Vec<&String> = versioned.keys().collect();
     keys.sort();
     println!(
@@ -213,6 +215,7 @@ async fn main() {
         db: db.clone(),
         web_path: web_path.clone(),
         versioned,
+        fingerprints,
         http: http.clone(),
         http_manual,
         http_guarded,
@@ -256,7 +259,8 @@ async fn main() {
 
     let app = axum::Router::new()
         .fallback(server::entry)
-        .with_state(state);
+        .with_state(state)
+        .layer(compression::layer());
     let addr = SocketAddr::from(([0, 0, 0, 0], args.port));
     let listener = tokio::net::TcpListener::bind(addr)
         .await

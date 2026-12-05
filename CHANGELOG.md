@@ -45,6 +45,14 @@
 - Plein écran de secours pris en charge par le lecteur quand le navigateur refuse celui de la page
 - **Tests** : dialogue entre l'interface et le lecteur vérifié dans un navigateur (`flutter test --platform chrome test/chrome`), messages du lecteur côté JavaScript, logique des raccourcis
 
+### 🚀 Performance du serveur
+- **Pages et catalogues plus légers à charger** : les réponses JSON de l'API (catalogues de chaînes, films et séries, guide) et les fichiers de l'application (`.js`, `.css`, `.html`, `.json`, `.svg`, `.wasm`) sont compressés en gzip quand le navigateur le demande. La compression se fait au fil de l'eau : un catalogue de plusieurs dizaines de Mo n'est jamais copié en entier en mémoire. Les flux vidéo, segments HLS, enregistrements, images et réponses de moins de 1 Ko ne sont jamais compressés
+- **Ouverture de l'application plus rapide au 2e lancement** : les fichiers dont l'adresse porte leur empreinte (`main.dart.js?v=…`, `flutter_bootstrap.js?v=…`, lecteur) sont gardés un an par le navigateur ; une mise à jour change l'empreinte, donc la nouvelle version est prise tout de suite. `index.html`, le service worker, `version.json` et `manifest.json` ne sont jamais gardés ; les autres fichiers de l'application sont revalidés à chaque visite (réponse 304 sans retéléchargement tant qu'ils n'ont pas changé)
+- **Moins de travail par requête** : la session et l'utilisateur sont gardés 60 s en mémoire au lieu d'être relus en base à chaque requête et à chaque segment HLS. Déconnexion, changement de mot de passe, suppression d'un compte, changement de droits administrateur et expiration de la session les oublient immédiatement : une session fermée est refusée tout de suite
+- **Mémoire du serveur stable dans la durée** : les caches du guide, des tables de chaînes, des logos, des sondes de fichiers, des playlists du proxy et des hôtes d'images en échec ont maintenant une taille maximale et une purge des entrées périmées
+- **Guides XMLTV plafonnés** (`XMLTV_MAX_MB`, 200 par défaut, téléchargé et décompressé) : une source trop grosse, ou une archive gzip piégée qui se gonfle en gigaoctets, est abandonnée avec une ligne dans le journal au lieu de saturer la mémoire du conteneur
+- **Table des chaînes lue plus économiquement** : le catalogue du Direct est lu avec les quatre champs utiles seulement, sans construire l'arbre JSON complet
+
 ### 🛡️ Fiabilité du serveur
 - **Arrêt des FFmpeg garanti** : SIGTERM, puis SIGKILL si le processus vit encore après 5 s. Un FFmpeg bloqué sur une lecture réseau ne garde plus sa connexion chez le fournisseur
 - **Zapping sur un compte à une seule connexion** : la connexion précédente n'est rendue qu'une fois son FFmpeg réellement terminé, la suivante n'est plus refusée par le panneau
