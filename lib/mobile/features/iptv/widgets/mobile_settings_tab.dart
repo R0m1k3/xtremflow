@@ -136,59 +136,10 @@ class _MobileSettingsTabState extends ConsumerState<MobileSettingsTab> {
           ),
           const SizedBox(height: 24),
 
-          // Display (the charter is dark only: no theme switch)
-          const _SectionHeader(title: 'Affichage'),
-          _Group(
-            children: [
-              _SwitchRow(
-                icon: Icons.access_time,
-                label: 'Afficher l’horloge',
-                value: settings.showClock,
-                onChanged: (val) =>
-                    ref.read(iptvSettingsProvider.notifier).setShowClock(val),
-              ),
-            ],
-          ),
-          const SizedBox(height: 24),
-
           // Streaming Settings
           const _SectionHeader(title: 'Lecture'),
           _Group(
             children: [
-              _DropdownSetting<StreamQuality>(
-                label: 'Qualité',
-                icon: Icons.high_quality_outlined,
-                value: settings.streamQuality,
-                items: StreamQuality.values,
-                labelBuilder: (v) => switch (v) {
-                  StreamQuality.low => 'Faible',
-                  StreamQuality.medium => 'Moyenne',
-                  StreamQuality.high => 'Élevée',
-                },
-                onChanged: (v) {
-                  if (v != null) {
-                    ref.read(iptvSettingsProvider.notifier).setStreamQuality(v);
-                  }
-                },
-              ),
-              const Divider(height: 1, indent: 52),
-              _DropdownSetting<BufferSize>(
-                label: 'Mémoire tampon',
-                icon: Icons.memory,
-                value: settings.bufferSize,
-                items: BufferSize.values,
-                labelBuilder: (v) => switch (v) {
-                  BufferSize.low => 'Faible',
-                  BufferSize.medium => 'Moyenne',
-                  BufferSize.high => 'Élevée',
-                },
-                onChanged: (v) {
-                  if (v != null) {
-                    ref.read(iptvSettingsProvider.notifier).setBufferSize(v);
-                  }
-                },
-              ),
-              const Divider(height: 1, indent: 52),
               _DropdownSetting<ConnectionTimeout>(
                 label: 'Délai d’attente',
                 icon: Icons.timer_outlined,
@@ -209,39 +160,6 @@ class _MobileSettingsTabState extends ConsumerState<MobileSettingsTab> {
                         .setConnectionTimeout(v);
                   }
                 },
-              ),
-              const Divider(height: 1, indent: 52),
-              _DropdownSetting<TranscodingMode>(
-                label: 'Transcodage',
-                icon: Icons.settings_input_component_outlined,
-                value: settings.transcodingMode,
-                items: TranscodingMode.values,
-                labelBuilder: (v) {
-                  switch (v) {
-                    case TranscodingMode.auto:
-                      return 'Auto';
-                    case TranscodingMode.forced:
-                      return 'Forcé';
-                    case TranscodingMode.disabled:
-                      return 'Direct';
-                  }
-                },
-                onChanged: (v) {
-                  if (v != null) {
-                    ref
-                        .read(iptvSettingsProvider.notifier)
-                        .setTranscodingMode(v);
-                  }
-                },
-              ),
-              const Divider(height: 1, indent: 52),
-              _SwitchRow(
-                icon: Icons.refresh,
-                label: 'Reconnexion automatique',
-                value: settings.autoReconnect,
-                onChanged: (val) => ref
-                    .read(iptvSettingsProvider.notifier)
-                    .setAutoReconnect(val),
               ),
             ],
           ),
@@ -381,31 +299,6 @@ class _SectionHeader extends StatelessWidget {
     return Padding(
       padding: const EdgeInsets.only(left: 4, bottom: 8),
       child: Text(title, style: AppTheme.eyebrow(fontSize: 14)),
-    );
-  }
-}
-
-class _SwitchRow extends StatelessWidget {
-  final IconData icon;
-  final String label;
-  final bool value;
-  final ValueChanged<bool> onChanged;
-
-  const _SwitchRow({
-    required this.icon,
-    required this.label,
-    required this.value,
-    required this.onChanged,
-  });
-
-  @override
-  Widget build(BuildContext context) {
-    return SwitchListTile(
-      contentPadding: const EdgeInsets.symmetric(horizontal: 16),
-      title: Text(label, style: AppTheme.body(fontSize: 16)),
-      secondary: Icon(icon, color: AppColors.textSecondary),
-      value: value,
-      onChanged: onChanged,
     );
   }
 }

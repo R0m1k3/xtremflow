@@ -1,34 +1,23 @@
-import 'package:hive/hive.dart';
 import 'package:equatable/equatable.dart';
 
-part 'playlist_config.g.dart';
-
-/// Hive model for Xtream Codes playlist configuration
+/// Configuration d'une playlist Xtream Codes
 ///
 /// Stores credentials for connecting to an Xtream server
-@HiveType(typeId: 1)
 class PlaylistConfig extends Equatable {
-  @HiveField(0)
   final String id;
 
-  @HiveField(1)
   final String name;
 
   /// Xtream server URL (without trailing slash)
-  @HiveField(2)
   final String dns;
 
-  @HiveField(3)
   final String username;
 
-  /// Xtream password (stored encrypted by Hive)
-  @HiveField(4)
+  /// Mot de passe Xtream
   final String password;
 
-  @HiveField(5)
   final DateTime createdAt;
 
-  @HiveField(6)
   final bool isActive;
 
   const PlaylistConfig({

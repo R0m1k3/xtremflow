@@ -1,21 +1,27 @@
+# Contexte de build : seul ce que le Dockerfile copie est nécessaire
+# (pubspec.yaml/lock, lib/, web/, assets/, analysis_options.yaml,
+# server/Cargo.toml, server/Cargo.lock, server/src/, entrypoint.sh).
 .git
 .gitignore
-.dart_tool
+.github/
+.claude/
+.agents/
+.dart_tool/
 .flutter-plugins
 .flutter-plugins-dependencies
 .packages
-.pub-cache
+.pub-cache/
 build/
-server/target
+server/target/
 ios/
 android/
-windows/
 linux/
 macos/
+windows/
+test/
+docs/
 *.log
 Dockerfile
-docker-compose.yml
-README.md
-task.md
-implementation_plan.md
-walkthrough.md
+.dockerignore
+docker-compose*.yml
+**/*.md

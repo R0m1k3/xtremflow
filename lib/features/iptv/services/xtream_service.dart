@@ -420,56 +420,6 @@ class XtreamService {
     }
   }
 
-  /// Get all VOD items (movies) grouped by category
-  Future<Map<String, List<VodItem>>> getVodItems({bool refresh = false}) async {
-    if (_currentPlaylist == null) throw Exception('No playlist configured');
-
-    final options = refresh
-        ? _cacheOptions
-              .copyWith(policy: CachePolicy.refreshForceCache)
-              .toExtra()
-        : _cacheOptions.toExtra();
-
-    try {
-      // Parallelize VOD categories and streams fetching
-      final results = await Future.wait([
-        _getVodCategories(),
-        _apiGet({
-          'action': 'get_vod_streams',
-        }, options: Options(extra: options)),
-      ]);
-
-      final categoryMap = results[0] as Map<String, String>;
-      final response = results[1] as Response;
-
-      final List<dynamic> vods = response.data as List<dynamic>;
-      final Map<String, List<VodItem>> groupedVods = {};
-
-      for (final vodData in vods) {
-        final data = vodData as Map<String, dynamic>;
-        final categoryId = data['category_id']?.toString() ?? '';
-        final categoryName = categoryMap[categoryId] ?? 'Uncategorized';
-        data['category_name'] = categoryName;
-
-        final vod = VodItem.fromJson(data);
-        groupedVods.putIfAbsent(categoryName, () => []).add(vod);
-      }
-
-      // Save to local cache
-      _saveToLocalCache('vod_items', groupedVods);
-
-      return groupedVods;
-    } catch (e) {
-      // Try to return from local cache if network fails
-      final cached = _loadFromLocalCache<VodItem>(
-        'vod_items',
-        VodItem.fromJson,
-      );
-      if (cached.isNotEmpty) return cached;
-      throw Exception('Failed to fetch VOD items: $e');
-    }
-  }
-
   /// Load Series categories mapping
   Future<Map<String, String>> _getSeriesCategories() async {
     if (_currentPlaylist == null) return {};
@@ -490,54 +440,6 @@ class XtreamService {
       return categoryMap;
     } catch (e) {
       return {};
-    }
-  }
-
-  /// Get all series grouped by category
-  Future<Map<String, List<Series>>> getSeries({bool refresh = false}) async {
-    if (_currentPlaylist == null) throw Exception('No playlist configured');
-
-    final options = refresh
-        ? _cacheOptions
-              .copyWith(policy: CachePolicy.refreshForceCache)
-              .toExtra()
-        : _cacheOptions.toExtra();
-
-    try {
-      // Parallelize Series categories and streams fetching
-      final results = await Future.wait([
-        _getSeriesCategories(),
-        _apiGet({'action': 'get_series'}, options: Options(extra: options)),
-      ]);
-
-      final categoryMap = results[0] as Map<String, String>;
-      final response = results[1] as Response;
-
-      final List<dynamic> seriesList = response.data as List<dynamic>;
-      final Map<String, List<Series>> groupedSeries = {};
-
-      for (final seriesData in seriesList) {
-        final data = seriesData as Map<String, dynamic>;
-        final categoryId = data['category_id']?.toString() ?? '';
-        final categoryName = categoryMap[categoryId] ?? 'Uncategorized';
-        data['category_name'] = categoryName;
-
-        final series = Series.fromJson(data);
-        groupedSeries.putIfAbsent(categoryName, () => []).add(series);
-      }
-
-      // Save to local cache
-      _saveToLocalCache('series_items', groupedSeries);
-
-      return groupedSeries;
-    } catch (e) {
-      // Try to return from local cache if network fails
-      final cached = _loadFromLocalCache<Series>(
-        'series_items',
-        Series.fromJson,
-      );
-      if (cached.isNotEmpty) return cached;
-      throw Exception('Failed to fetch series: $e');
     }
   }
 
@@ -781,32 +683,6 @@ class XtreamService {
           ),
         )
         .toList();
-  }
-
-  /// Get short EPG as ShortEPG object (for EPGWidget)
-  Future<xm.ShortEPG> getShortEPG(String streamId) async {
-    final programmes = await _fetchEpgProgrammes(streamId);
-    if (programmes.isEmpty) return const xm.ShortEPG();
-
-    final now = DateTime.now();
-    for (var i = 0; i < programmes.length; i++) {
-      final start = DateTime.tryParse('${programmes[i]['start']}');
-      final stop = DateTime.tryParse('${programmes[i]['end']}');
-      if (start == null || stop == null) continue;
-      if (now.isBefore(start) || !now.isBefore(stop)) continue;
-
-      final duration = stop.difference(start).inSeconds;
-      return xm.ShortEPG(
-        nowPlaying: programmes[i]['title']?.toString(),
-        nextPlaying: i + 1 < programmes.length
-            ? programmes[i + 1]['title']?.toString()
-            : null,
-        progress: duration > 0
-            ? now.difference(start).inSeconds / duration
-            : null,
-      );
-    }
-    return const xm.ShortEPG();
   }
 
   /// Guide d'une chaîne, servi par le backend `/api/epg/<streamId>`.

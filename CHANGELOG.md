@@ -2,6 +2,15 @@
 
 ## Non publié
 
+### 🧹 Ménage
+- **Réglages inertes retirés** : qualité du flux, taille du tampon, reconnexion automatique, cache EPG, mode de transcodage, lecture directe, horloge, ratio d'image et type de lecteur n'étaient lus par aucune partie de l'appli ni du serveur. Les écrans Réglages (ordinateur et mobile) ne gardent que ce qui agit : délai de connexion, accélération GPU, aperçu du Direct, adresse du serveur, filtres. Les anciens réglages enregistrés se lisent toujours
+- **Code mort supprimé** : écrans et services jamais appelés (horloge, EPG en surimpression, téléchargements, sous-titres, thème, cache mémoire d'images…), ainsi que les modèles Hive jamais enregistrés
+- **Dépendances allégées** : lecteurs vidéo Flutter, Hive, Lottie, génération de code (`build_runner`) et autres paquets sans usage sont retirés ; le `Dockerfile` ne lance plus `build_runner`
+- **Dépôt** : outils BMAD, scripts PowerShell du build Windows, anciens documents archivés et `Dockerfile.fast` supprimés ; `.dockerignore` complété ; `CLAUDE.md` réécrit pour ce projet
+- **PWA** : les icônes `Icon-192.png`, `Icon-512.png` et `favicon.png` étaient des JPEG renommés ; ce sont maintenant de vrais PNG. Les couleurs du manifeste suivent le fond de l'appli (`#101216`)
+- La variable `NVIDIA_GPU` (lue nulle part) disparaît de `docker-compose.yml` et du README : l'accélération GPU se règle dans Réglages
+- **Version unique** : l'appli et le serveur sont alignés sur 1.2.0
+
 ### ⚡ Performance
 - **Démarrage plus léger** : Films, Séries, Enregistrements et Réglages ne chargent leurs données qu'à leur première ouverture (web et mobile) ; un onglet ouvert garde sa position, sa recherche et son état
 - **Rien ne tourne en cachette** : le suivi des enregistrements et les carrousels s'arrêtent quand leur onglet n'est pas à l'écran ou que la page du navigateur est cachée, et reprennent au retour (les enregistrements se rafraîchissent aussitôt) ; l'aperçu muet du Direct rend sa connexion quand la page est cachée

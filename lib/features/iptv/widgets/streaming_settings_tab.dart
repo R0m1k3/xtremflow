@@ -31,54 +31,6 @@ class StreamingSettingsTab extends ConsumerWidget {
         ),
         const SizedBox(height: 24),
 
-        // Note: Player type is now automatically determined:
-        // - Live TV uses Player Lite (MPEG-TS)
-        // - Movies/Series use Player Standard
-
-        // Quality Section
-        _buildSectionCard(
-          context: context,
-          title: 'Qualité vidéo',
-          icon: Icons.high_quality,
-          children: [
-            _buildDropdownTile<StreamQuality>(
-              title: 'Qualité du flux',
-              subtitle: 'Débit : ${settings.bitrateKbps} kbps',
-              value: settings.streamQuality,
-              items: StreamQuality.values,
-              onChanged: (v) => notifier.setStreamQuality(v!),
-              labelBuilder: (v) => switch (v) {
-                StreamQuality.low => 'Faible (1,5 Mbit/s)',
-                StreamQuality.medium => 'Moyen (3 Mbit/s)',
-                StreamQuality.high => 'Élevé (5 Mbit/s)',
-              },
-            ),
-          ],
-        ),
-        const SizedBox(height: 16),
-
-        // Buffer Section
-        _buildSectionCard(
-          context: context,
-          title: 'Tampon et latence',
-          icon: Icons.speed,
-          children: [
-            _buildDropdownTile<BufferSize>(
-              title: 'Taille du tampon',
-              subtitle: 'Segments HLS : ${settings.hlsSegmentDuration}s',
-              value: settings.bufferSize,
-              items: BufferSize.values,
-              onChanged: (v) => notifier.setBufferSize(v!),
-              labelBuilder: (v) => switch (v) {
-                BufferSize.low => 'Faible (latence min)',
-                BufferSize.medium => 'Moyen (équilibré)',
-                BufferSize.high => 'Élevé (stabilité max)',
-              },
-            ),
-          ],
-        ),
-        const SizedBox(height: 16),
-
         // Connection Section
         _buildSectionCard(
           context: context,
@@ -95,76 +47,6 @@ class StreamingSettingsTab extends ConsumerWidget {
                 ConnectionTimeout.short => 'Court (15 s)',
                 ConnectionTimeout.medium => 'Moyen (30 s)',
                 ConnectionTimeout.long => 'Long (60 s)',
-              },
-            ),
-            const Divider(height: 1, color: AppColors.hairline),
-            SwitchListTile(
-              title: Text(
-                'Reconnexion automatique',
-                style: AppTheme.body(fontSize: 15),
-              ),
-              subtitle: Text(
-                'Se reconnecter en cas de coupure',
-                style: AppTheme.body(fontSize: 13, color: AppColors.textMuted),
-              ),
-              value: settings.autoReconnect,
-              onChanged: (v) => notifier.setAutoReconnect(v),
-            ),
-          ],
-        ),
-        const SizedBox(height: 16),
-
-        // Transcoding Section
-        _buildSectionCard(
-          context: context,
-          title: 'Transcodage',
-          icon: Icons.transform,
-          children: [
-            _buildDropdownTile<TranscodingMode>(
-              title: 'Mode de transcodage',
-              subtitle: 'Comment le flux est traité',
-              value: settings.transcodingMode,
-              items: TranscodingMode.values,
-              onChanged: (v) => notifier.setTranscodingMode(v!),
-              labelBuilder: (v) => switch (v) {
-                TranscodingMode.auto => 'Auto (recommandé)',
-                TranscodingMode.forced => 'Forcé (toujours transcoder)',
-                TranscodingMode.disabled => 'Désactivé (direct)',
-              },
-            ),
-            const Divider(height: 1, color: AppColors.hairline),
-            SwitchListTile(
-              title: Text(
-                'Préférer la lecture directe',
-                style: AppTheme.body(fontSize: 15),
-              ),
-              subtitle: Text(
-                'Utiliser le flux original si compatible',
-                style: AppTheme.body(fontSize: 13, color: AppColors.textMuted),
-              ),
-              value: settings.preferDirectPlay,
-              onChanged: (v) => notifier.setPreferDirectPlay(v),
-            ),
-          ],
-        ),
-        const SizedBox(height: 16),
-
-        // Cache Section
-        _buildSectionCard(
-          context: context,
-          title: 'Cache EPG',
-          icon: Icons.schedule,
-          children: [
-            _buildDropdownTile<EpgCacheDuration>(
-              title: 'Durée du cache EPG',
-              subtitle: '${settings.epgCacheMinutes} minutes',
-              value: settings.epgCacheDuration,
-              items: EpgCacheDuration.values,
-              onChanged: (v) => notifier.setEpgCacheDuration(v!),
-              labelBuilder: (v) => switch (v) {
-                EpgCacheDuration.short => 'Court (5 min)',
-                EpgCacheDuration.medium => 'Moyen (15 min)',
-                EpgCacheDuration.long => 'Long (1 heure)',
               },
             ),
           ],

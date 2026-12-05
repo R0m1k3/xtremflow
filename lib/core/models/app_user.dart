@@ -1,31 +1,21 @@
-import 'package:hive/hive.dart';
 import 'package:equatable/equatable.dart';
 
-part 'app_user.g.dart';
-
-/// Hive model for local application users
+/// Utilisateur local de l'application
 /// 
-/// Stores user credentials with hashed passwords and admin privileges
-@HiveType(typeId: 0)
+/// Identifiants (mot de passe haché) et droit d'administration.
 class AppUser extends Equatable {
-  @HiveField(0)
   final String id;
 
-  @HiveField(1)
   final String username;
 
   /// Password hash in format "salt:hash"
-  @HiveField(2)
   final String passwordHash;
 
-  @HiveField(3)
   final bool isAdmin;
 
   /// List of playlist IDs assigned to this user
-  @HiveField(4)
   final List<String> assignedPlaylistIds;
 
-  @HiveField(5)
   final DateTime createdAt;
 
   const AppUser({

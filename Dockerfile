@@ -40,10 +40,7 @@ RUN flutter pub get
 # Everything except what's in .dockerignore (built-in protection)
 COPY . .
 
-# 4. Code Generation
-RUN dart run build_runner build --delete-conflicting-outputs
-
-# 5. Compilation (SLOWEST STEP - INEVITABLE)
+# 4. Compilation (SLOWEST STEP - INEVITABLE)
 # This step MUST run if you modified any Dart file.
 RUN flutter build web --release --base-href="/" --no-tree-shake-icons --no-pub
 
