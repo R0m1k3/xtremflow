@@ -35,6 +35,7 @@
 - **Raccourcis** : touche Retour des télécommandes, touches média (lecture, pause, stop, avance et retour rapides, chaîne ±, volume ±), ↑/↓ pour le volume hors direct, numéro de chaîne au clavier en direct, Page préc./suiv. pour zapper
 - Plein écran de secours pris en charge par le lecteur quand le navigateur refuse celui de la page
 - **Tests** : dialogue entre l'interface et le lecteur vérifié dans un navigateur (`flutter test --platform chrome test/chrome`), messages du lecteur côté JavaScript, logique des raccourcis
+
 ### 🛡️ Fiabilité du serveur
 - **Arrêt des FFmpeg garanti** : SIGTERM, puis SIGKILL si le processus vit encore après 5 s. Un FFmpeg bloqué sur une lecture réseau ne garde plus sa connexion chez le fournisseur
 - **Zapping sur un compte à une seule connexion** : la connexion précédente n'est rendue qu'une fois son FFmpeg réellement terminé, la suivante n'est plus refusée par le panneau
