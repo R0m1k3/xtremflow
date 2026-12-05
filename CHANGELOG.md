@@ -2,6 +2,49 @@
 
 ## Non publié
 
+### 🧹 Ménage
+- **Réglages inertes retirés** : qualité du flux, taille du tampon, reconnexion automatique, cache EPG, mode de transcodage, lecture directe, horloge, ratio d'image et type de lecteur n'étaient lus par aucune partie de l'appli ni du serveur. Les écrans Réglages (ordinateur et mobile) ne gardent que ce qui agit : délai de connexion, accélération GPU, aperçu du Direct, adresse du serveur, filtres. Les anciens réglages enregistrés se lisent toujours
+- **Code mort supprimé** : écrans et services jamais appelés (horloge, EPG en surimpression, téléchargements, sous-titres, thème, cache mémoire d'images…), ainsi que les modèles Hive jamais enregistrés
+- **Dépendances allégées** : lecteurs vidéo Flutter, Hive, Lottie, génération de code (`build_runner`) et autres paquets sans usage sont retirés ; le `Dockerfile` ne lance plus `build_runner`
+- **Dépôt** : outils BMAD, scripts PowerShell du build Windows, anciens documents archivés et `Dockerfile.fast` supprimés ; `.dockerignore` complété ; `CLAUDE.md` réécrit pour ce projet
+- **PWA** : les icônes `Icon-192.png`, `Icon-512.png` et `favicon.png` étaient des JPEG renommés ; ce sont maintenant de vrais PNG. Les couleurs du manifeste suivent le fond de l'appli (`#101216`)
+- La variable `NVIDIA_GPU` (lue nulle part) disparaît de `docker-compose.yml` et du README : l'accélération GPU se règle dans Réglages
+- **Version unique** : l'appli et le serveur sont alignés sur 1.2.0
+
+### ⚡ Performance
+- **Démarrage plus léger** : Films, Séries, Enregistrements et Réglages ne chargent leurs données qu'à leur première ouverture (web et mobile) ; un onglet ouvert garde sa position, sa recherche et son état
+- **Rien ne tourne en cachette** : le suivi des enregistrements et les carrousels s'arrêtent quand leur onglet n'est pas à l'écran ou que la page du navigateur est cachée, et reprennent au retour (les enregistrements se rafraîchissent aussitôt) ; l'aperçu muet du Direct rend sa connexion quand la page est cachée
+- **Recherche fluide dans le Direct et le Guide TV** : le filtrage attend la fin de la frappe (≈ 250 ms) et n'est plus refait à chaque image, même avec 57 000 chaînes
+- **Catalogues volumineux** : plus d'écriture dans le stockage du navigateur au-delà de 2 Mo (elle échouait de toute façon) et les caches des autres IPTV ne sont plus effacés ; le cache mémoire d'une heure est conservé
+- **Moins de reconstructions** : les écrans ne se redessinent plus pour un réglage qui ne les concerne pas, et les réglages ne sont plus rechargés à chaque changement d'état de la connexion
+
+### 🧭 Écrans qui disent ce qui se passe
+- **Favoris, reprises de lecture et « vu » rangés par IPTV** : ils étaient communs à toutes les IPTV, si bien que le favori n° 1234 de l'une marquait la chaîne n° 1234 de l'autre. Les données existantes sont reprises par chaque IPTV à sa première ouverture, rien n'est perdu
+- **« Vu » coché à la fin du film ou de l'épisode** (90 % de la durée), plus dès le lancement
+- **Films et Séries** (web et mobile) : une grille vide dit pourquoi (« Aucun film ne correspond », filtre des catégories) et un chargement en échec propose **Réessayer** au lieu d'un écran noir ; le défilement ne relance plus la requête en boucle après un échec
+- **Guide TV** : changer vite de chaîne n'affiche plus le programme de la précédente sous le nom de la nouvelle ; erreur lisible avec Réessayer
+- **Récurrents** : un chargement en échec ne ressemble plus à une liste vide
+- Plus de mise à jour d'un écran déjà fermé après une réponse tardive (fiche série)
+
+### 🔌 Session et réseau
+- **Session expirée : retour à l'écran de connexion** avec le message « Session expirée, reconnectez-vous ». L'appli restait ouverte sur des écrans vides ou des « Erreur 401 »
+- **Une coupure de réseau ne déconnecte plus** : au chargement de la page, le jeton n'est effacé que si le serveur le refuse ; sinon la vérification est retentée
+- **Délai d'attente de 60 s** sur les requêtes du guide et des enregistrements : trois requêtes pendues suffisaient à éteindre le guide pour toute l'appli
+- **Recherche en échec distinguée de « aucun résultat »** dans Films et Séries (web et mobile)
+- **Enregistrements** : « arrêté », « supprimé » ou « créé » ne s'affichent plus quand le serveur a refusé ; l'écran Auto NBA ne reste plus figé après une panne de réseau
+- **Administration** : une IPTV refusée par le serveur (adresse invalide, par exemple) affiche le motif et garde la fenêtre ouverte au lieu de se fermer comme si elle était enregistrée
+- Message de connexion clair : « Identifiants incorrects », « Trop de tentatives », « Serveur injoignable »
+
+### ▶️ Lecteur plus fiable
+- **Une lecture qui échoue le dit, avec un bouton Réessayer** : l'erreur restait dans la page du lecteur, sans bouton, sous des commandes qui affichaient toujours « lecture ». Elle remonte maintenant à l'interface, qui affiche la plaque d'erreur (Réessayer, Chaîne suivante en direct, Retour)
+- **« Connexion… » jusqu'à la première image** en direct : l'indication disparaissait dès la création du lecteur, avant toute image
+- **Son coupé qui reste coupé après un zap** : volume et vitesse partent quand le lecteur se dit prêt, plus à l'aveugle après 500 ms
+- **Zapper vite n'ouvre qu'un flux** : plusieurs appuis rapprochés ouvraient une connexion par appui chez le fournisseur. Les messages d'un lecteur déjà remplacé (zap, changement de qualité, reprise) sont ignorés
+- **Lecteur bloqué après un échec de reprise** : la barre de lecture et les sauts ne répondaient plus
+- **Raccourcis** : touche Retour des télécommandes, touches média (lecture, pause, stop, avance et retour rapides, chaîne ±, volume ±), ↑/↓ pour le volume hors direct, numéro de chaîne au clavier en direct, Page préc./suiv. pour zapper
+- Plein écran de secours pris en charge par le lecteur quand le navigateur refuse celui de la page
+- **Tests** : dialogue entre l'interface et le lecteur vérifié dans un navigateur (`flutter test --platform chrome test/chrome`), messages du lecteur côté JavaScript, logique des raccourcis
+
 ### 🚀 Performance du serveur
 - **Pages et catalogues plus légers à charger** : les réponses JSON de l'API (catalogues de chaînes, films et séries, guide) et les fichiers de l'application (`.js`, `.css`, `.html`, `.json`, `.svg`, `.wasm`) sont compressés en gzip quand le navigateur le demande. La compression se fait au fil de l'eau : un catalogue de plusieurs dizaines de Mo n'est jamais copié en entier en mémoire. Les flux vidéo, segments HLS, enregistrements, images et réponses de moins de 1 Ko ne sont jamais compressés
 - **Ouverture de l'application plus rapide au 2e lancement** : les fichiers dont l'adresse porte leur empreinte (`main.dart.js?v=…`, `flutter_bootstrap.js?v=…`, lecteur) sont gardés un an par le navigateur ; une mise à jour change l'empreinte, donc la nouvelle version est prise tout de suite. `index.html`, le service worker, `version.json` et `manifest.json` ne sont jamais gardés ; les autres fichiers de l'application sont revalidés à chaque visite (réponse 304 sans retéléchargement tant qu'ils n'ont pas changé)

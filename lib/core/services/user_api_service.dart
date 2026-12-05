@@ -111,27 +111,6 @@ class UserApiService {
     }
   }
 
-  /// Toggle admin status (Admin only)
-  Future<UserResult> toggleAdmin(String userId, bool isAdmin) async {
-    try {
-      _api.restoreToken();
-      final response = await _api.put('/api/users/$userId', data: {
-        'isAdmin': isAdmin,
-      },);
-
-      final data = response.data as Map<String, dynamic>;
-      
-      if (data['success'] == true) {
-        return UserResult(success: true);
-      }
-      return UserResult(
-        success: false,
-        error: data['error'] as String? ?? 'Failed to update user',
-      );
-    } catch (e) {
-      return UserResult(success: false, error: 'Network error: $e');
-    }
-  }
 }
 
 /// Result of user operation

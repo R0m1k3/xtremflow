@@ -224,7 +224,7 @@ class _SideRailState extends ConsumerState<SideRail> {
                         RailItem(
                           icon: Icons.account_circle_outlined,
                           label:
-                              ref.watch(authProvider).currentUser?.username ??
+                              ref.watch(authProvider.select((a) => a.currentUser?.username)) ??
                               'Compte',
                           showLabel: labels,
                           onPressed: _account,

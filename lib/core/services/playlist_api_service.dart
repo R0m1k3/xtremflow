@@ -1,4 +1,5 @@
 import '../api/api_client.dart';
+import '../api/session_events.dart';
 import '../models/playlist_config.dart';
 
 /// Service for managing playlists via API
@@ -25,29 +26,32 @@ class PlaylistApiService {
         password: playlist['password'] as String,
         createdAt:
             DateTime.tryParse(playlist['createdAt'] as String? ?? '') ??
-                DateTime.now(),
+            DateTime.now(),
       );
     }).toList();
   }
 
   /// Create a new playlist
-  Future<PlaylistConfig?> createPlaylist({
+  Future<PlaylistConfig> createPlaylist({
     required String name,
     required String dns,
     required String username,
     required String password,
   }) async {
     try {
-      final response = await _api.post('/api/playlists', data: {
-        'name': name,
-        'serverUrl': dns,
-        'username': username,
-        'password': password,
-        'dns': dns,
-      },);
+      final response = await _api.post(
+        '/api/playlists',
+        data: {
+          'name': name,
+          'serverUrl': dns,
+          'username': username,
+          'password': password,
+          'dns': dns,
+        },
+      );
 
       final data = response.data as Map<String, dynamic>;
-      
+
       if (data['success'] == true) {
         final playlist = data['playlist'] as Map<String, dynamic>;
         return PlaylistConfig(
@@ -56,18 +60,21 @@ class PlaylistApiService {
           dns: playlist['serverUrl'] as String? ?? playlist['dns'] as String,
           username: playlist['username'] as String,
           password: playlist['password'] as String,
-          createdAt: DateTime.tryParse(playlist['createdAt'] as String? ?? '') ?? DateTime.now(),
+          createdAt:
+              DateTime.tryParse(playlist['createdAt'] as String? ?? '') ??
+              DateTime.now(),
         );
       }
-      return null;
+      throw ApiFailure(serverErrorMessage(response.statusCode, data));
+    } on ApiFailure {
+      rethrow;
     } catch (e) {
-      print('Error creating playlist: $e');
-      return null;
+      throw ApiFailure(apiErrorMessage(e));
     }
   }
 
   /// Update a playlist
-  Future<PlaylistConfig?> updatePlaylist({
+  Future<PlaylistConfig> updatePlaylist({
     required String id,
     required String name,
     required String dns,
@@ -75,16 +82,19 @@ class PlaylistApiService {
     required String password,
   }) async {
     try {
-      final response = await _api.put('/api/playlists/$id', data: {
-        'name': name,
-        'serverUrl': dns,
-        'username': username,
-        'password': password,
-        'dns': dns,
-      },);
+      final response = await _api.put(
+        '/api/playlists/$id',
+        data: {
+          'name': name,
+          'serverUrl': dns,
+          'username': username,
+          'password': password,
+          'dns': dns,
+        },
+      );
 
       final data = response.data as Map<String, dynamic>;
-      
+
       if (data['success'] == true) {
         final playlist = data['playlist'] as Map<String, dynamic>;
         return PlaylistConfig(
@@ -93,13 +103,16 @@ class PlaylistApiService {
           dns: playlist['serverUrl'] as String? ?? playlist['dns'] as String,
           username: playlist['username'] as String,
           password: playlist['password'] as String,
-          createdAt: DateTime.tryParse(playlist['createdAt'] as String? ?? '') ?? DateTime.now(),
+          createdAt:
+              DateTime.tryParse(playlist['createdAt'] as String? ?? '') ??
+              DateTime.now(),
         );
       }
-      return null;
+      throw ApiFailure(serverErrorMessage(response.statusCode, data));
+    } on ApiFailure {
+      rethrow;
     } catch (e) {
-      print('Error updating playlist: $e');
-      return null;
+      throw ApiFailure(apiErrorMessage(e));
     }
   }
 
@@ -110,8 +123,16 @@ class PlaylistApiService {
       final data = response.data as Map<String, dynamic>;
       return data['success'] == true;
     } catch (e) {
-      print('Error deleting playlist: $e');
-      return false;
+      throw ApiFailure(apiErrorMessage(e));
     }
   }
+}
+
+/// Échec d'un appel, avec le texte à montrer à l'utilisateur.
+class ApiFailure implements Exception {
+  const ApiFailure(this.message);
+  final String message;
+
+  @override
+  String toString() => message;
 }

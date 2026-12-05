@@ -13,6 +13,7 @@ class MobilePlayerScreen extends ConsumerWidget {
   final PlaylistConfig playlist;
   final List<dynamic>? channels;
   final double? startTime;
+  final void Function(String streamId)? onWatched;
 
   const MobilePlayerScreen({
     super.key,
@@ -23,6 +24,7 @@ class MobilePlayerScreen extends ConsumerWidget {
     this.containerExtension = 'mp4',
     this.channels,
     this.startTime,
+    this.onWatched,
   });
 
   @override
@@ -38,6 +40,7 @@ class MobilePlayerScreen extends ConsumerWidget {
       containerExtension: containerExtension,
       channels: channels,
       startTime: startTime,
+      onWatched: onWatched,
     );
   }
 }

@@ -199,6 +199,11 @@
     this.preview = p.get('preview') === '1';
     this._previewSent = null;
 
+    // Numéro de l'iframe attribué par le parent (`gen=`) et recopié dans
+    // chaque message : le parent écarte ainsi ce qu'une iframe déjà
+    // remplacée (zap, changement de qualité) émet encore.
+    this.gen = p.get('gen');
+
     // Décalage du média par rapport au début du contenu. Un enregistrement
     // ouvert à 45 min est transcodé par FFmpeg *depuis* 45 min : le média
     // commence à 0 alors que la lecture, elle, est à 2700 s. Tout ce qui
@@ -331,6 +336,7 @@
     // Un aperçu ne parle que de son état : ses positions ou son activité ne
     // doivent pas atteindre un autre lecteur ouvert par le parent.
     if (this.preview && (!msg || msg.type !== 'preview_state')) return;
+    if (msg && this.gen !== null && this.gen !== undefined) msg.gen = this.gen;
     // Cible restreinte à notre origine : l'iframe est toujours même-origine
     // que le parent Flutter, un wildcard '*' livrerait l'état du player à
     // n'importe quelle page qui embarquerait player.html.
@@ -1123,8 +1129,29 @@
           v.muted = false;
           if (v.volume === 0) v.volume = 1;
           break;
+        case 'request_fullscreen':
+          // Secours du parent quand le plein écran du document est refusé.
+          try {
+            var enter = v.requestFullscreen || v.webkitRequestFullscreen ||
+              v.webkitEnterFullscreen;
+            if (enter) enter.call(v);
+          } catch (e) {}
+          break;
       }
     });
+    // Le parent attend ce signal pour envoyer volume et vitesse : envoyés
+    // à l'aveugle après un délai, ils se perdaient quand la page n'était
+    // pas encore chargée, et le son revenait alors qu'il était coupé.
+    this.send({ type: 'player_ready' });
+  };
+
+  /**
+   * Échec définitif (après les nouveaux essais de la page) : le parent
+   * l'affiche et propose de réessayer. Avant, l'erreur restait dans l'iframe,
+   * sans bouton, sous une interface qui continuait d'afficher « lecture ».
+   */
+  XFPlayer.prototype.reportFatal = function (message) {
+    this.send({ type: 'playback_error', message: String(message || '') });
   };
 
   XFPlayer.prototype.destroy = function () {

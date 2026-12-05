@@ -52,6 +52,7 @@ class _SeriesDetailScreenState extends ConsumerState<SeriesDetailScreen> {
 
       final service = ref.read(xtreamServiceProvider(widget.playlist));
       final info = await service.getSeriesInfo(widget.series.seriesId);
+      if (!mounted) return;
 
       setState(() {
         _seriesInfo = info;
@@ -62,6 +63,7 @@ class _SeriesDetailScreenState extends ConsumerState<SeriesDetailScreen> {
         }
       });
     } catch (e) {
+      if (!mounted) return;
       setState(() {
         _error = e.toString();
         _isLoading = false;
@@ -377,8 +379,7 @@ class _SeriesDetailScreenState extends ConsumerState<SeriesDetailScreen> {
   }
 
   Future<void> _playEpisode(Episode episode, String episodeKey) async {
-    // Mark as watched when playing
-    ref.read(watchHistoryProvider.notifier).markEpisodeWatched(episodeKey);
+    final history = ref.read(watchHistoryProvider.notifier);
 
     // Fetch actual duration from API if not available
     Duration? episodeDuration;
@@ -413,6 +414,7 @@ class _SeriesDetailScreenState extends ConsumerState<SeriesDetailScreen> {
           containerExtension: episode.containerExtension ?? 'mkv',
           duration: episodeDuration,
           startTime: resumeAt,
+          onWatched: (_) => history.markEpisodeWatched(episodeKey),
         ),
       ),
     );

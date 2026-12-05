@@ -16,6 +16,7 @@ import '../providers/settings_provider.dart';
 import '../screens/series_detail_screen.dart';
 import 'live_widgets.dart' show SectionTitle;
 import 'movies_tab.dart' show PosterCard;
+import 'catalogue_notice.dart';
 
 class SeriesTab extends ConsumerStatefulWidget {
   final PlaylistConfig playlist;
@@ -36,9 +37,14 @@ class _SeriesTabState extends ConsumerState<SeriesTab> {
   List<Series>? _searchResults;
   String _searchQuery = '';
   bool _isLoading = false;
+
+  /// Dernier chargement en échec : affiché avec « Réessayer », et le
+  /// défilement ne relance plus la requête en boucle.
+  String? _loadError;
   bool _isSearching = false;
   bool _hasMore = true;
   int _currentOffset = 0;
+
   /// Incrémenté quand le filtre change : une page encore en route pour
   /// l'ancien filtre est ignorée.
   int _generation = 0;
@@ -113,8 +119,13 @@ class _SeriesTabState extends ConsumerState<SeriesTab> {
         });
       }
     } catch (e) {
-      if (mounted) {
+      if (mounted && _searchQuery == query) {
         setState(() => _isSearching = false);
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(
+            content: Text('Recherche impossible. Vérifiez la connexion.'),
+          ),
+        );
       }
     }
   }
@@ -128,12 +139,13 @@ class _SeriesTabState extends ConsumerState<SeriesTab> {
       _currentOffset = 0;
       _hasMore = true;
       _isLoading = false;
+      _loadError = null;
     });
     _loadMoreSeries();
   }
 
   Future<void> _loadMoreSeries() async {
-    if (_isLoading || !_hasMore) return;
+    if (_isLoading || !_hasMore || _loadError != null) return;
 
     setState(() {
       _isLoading = true;
@@ -147,7 +159,7 @@ class _SeriesTabState extends ConsumerState<SeriesTab> {
         limit: _pageSize,
         keywords: ref.read(iptvSettingsProvider).seriesKeywords,
       );
-      if (generation != _generation) return;
+      if (generation != _generation || !mounted) return;
 
       setState(() {
         _series.addAll(newSeries);
@@ -156,15 +168,17 @@ class _SeriesTabState extends ConsumerState<SeriesTab> {
         _isLoading = false;
       });
     } catch (e) {
+      if (!mounted) return;
       setState(() {
         _isLoading = false;
+        _loadError = 'Impossible de charger les séries. Vérifiez la connexion.';
       });
-      if (mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(content: Text('Impossible de charger les séries : $e')),
-        );
-      }
     }
+  }
+
+  void _retryLoad() {
+    setState(() => _loadError = null);
+    _loadMoreSeries();
   }
 
   String? _formatRating(String? rating) {
@@ -239,13 +253,16 @@ class _SeriesTabState extends ConsumerState<SeriesTab> {
 
   @override
   Widget build(BuildContext context) {
-    final settings = ref.watch(iptvSettingsProvider);
-    ref.listen(
-      iptvSettingsProvider.select((s) => s.seriesKeywords.join(',')),
-      (previous, next) {
-        if (previous != next) _reloadCatalogue();
-      },
-    );
+    // On ne se reconstruit que si le filtre Séries change ; la valeur lue est la
+    // plus récente.
+    ref.watch(iptvSettingsProvider.select((s) => s.seriesCategoryFilter));
+    final settings = ref.read(iptvSettingsProvider);
+    ref.listen(iptvSettingsProvider.select((s) => s.seriesKeywords.join(',')), (
+      previous,
+      next,
+    ) {
+      if (previous != next) _reloadCatalogue();
+    });
 
     final bool showingResults =
         _searchQuery.isNotEmpty && _searchResults != null;
@@ -368,6 +385,17 @@ class _SeriesTabState extends ConsumerState<SeriesTab> {
           ),
 
           // Loader
+          if (_loadError != null && _searchResults == null)
+            SliverToBoxAdapter(
+              child: CatalogueNotice(message: _loadError!, onRetry: _retryLoad),
+            )
+          else if (!_isLoading && !_isSearching && displaySeries.isEmpty)
+            SliverToBoxAdapter(
+              child: CatalogueNotice(
+                message: _searchResults != null ? 'Aucune série ne correspond' : 'Aucune série : vérifiez le filtre des catégories dans Réglages.',
+              ),
+            ),
+
           if (_isLoading)
             const SliverToBoxAdapter(
               child: Padding(

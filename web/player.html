@@ -89,8 +89,14 @@
                 loadingHint.textContent = '';
             }
 
+            // `host=1` : le lecteur Flutter affiche lui-même l'erreur, avec
+            // un bouton Réessayer ; la page ne la double pas.
+            var hosted = new URLSearchParams(location.search).get('host') === '1';
+
             function showError(msg) {
                 hideLoading();
+                if (player) player.reportFatal(msg);
+                if (hosted) return;
                 errorBox.style.display = 'block';
                 errorMessage.textContent = msg || 'Erreur de chargement';
                 playOverlay.style.display = 'none';

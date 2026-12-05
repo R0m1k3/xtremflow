@@ -83,7 +83,6 @@ L'image publiée est `ghcr.io/r0m1k3/xtremflow:latest`.
 | `TZ` | `Europe/Paris` | Fuseau du conteneur (les enregistrements sont stockés en UTC) |
 | `MAX_CONCURRENT_RECORDINGS` | `2` | Enregistrements simultanés |
 | `EPG_XMLTV_URLS` | fichiers FR, CH, BE | Sources XMLTV de repli (vide : aucun appel sortant) |
-| `NVIDIA_GPU` | `false` | Transcodage NVENC |
 | `ADMIN_INITIAL_PASSWORD` | *(généré)* | Mot de passe initial du compte admin |
 | `MIN_FREE_DISK_MB` | `500` | Espace libre minimal pour démarrer ou reprendre une capture et à chaque reconnexion. Sous ce seuil, ou si le disque se remplit pendant l'écriture, l'enregistrement s'arrête (« Disque plein : enregistrement arrêté ») et le début déjà capturé est conservé en `.ts` |
 | `MAX_STREAMS_PER_USER` | `4` | FFmpeg de lecture simultanés (HLS, aperçus et `turbo.ts` compris) par utilisateur. Au-delà, le plus ancien est fermé pour faire place au nouveau. `0` : sans limite. Les captures des enregistrements ne comptent pas |
@@ -122,8 +121,6 @@ XTREMFLOW_DB_PATH=./dev.db cargo run -- --port 8089 --path ../build/web
 ```
 
 `XTREMFLOW_DB_PATH` (défaut `/app/data/xtremflow.db`) et `RECORDINGS_DIR` (défaut `/app/recordings`) permettent de lancer le serveur hors conteneur. La base SQLite est compatible avec celle de l'ancien serveur Dart : schéma, migrations et formats de date sont identiques, une base existante est reprise telle quelle.
-
-Le build Windows natif est documenté dans [`BUILD.md`](BUILD.md).
 
 ## Structure du projet
 
