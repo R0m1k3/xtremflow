@@ -191,7 +191,9 @@ class _EpgGuideViewState extends ConsumerState<_EpgGuideView>
       final response = await AuthedHttp.get(
         Uri.parse('/api/epg/${ch.streamId}'),
       );
-      if (mounted) {
+      // Une autre chaîne a été choisie entre-temps : sa réponse fait foi.
+      // La plus lente des deux s'affichait sous le nom de la plus récente.
+      if (mounted && identical(_selectedChannel, ch)) {
         if (response.statusCode == 200) {
           final data = json.decode(response.body) as Map<String, dynamic>;
           final list = (data['programmes'] as List<dynamic>? ?? [])
@@ -203,16 +205,16 @@ class _EpgGuideViewState extends ConsumerState<_EpgGuideView>
           });
         } else {
           setState(() {
-            _epgError = 'Erreur ${response.statusCode}: ${response.body}';
+            _epgError = AuthedHttp.failure(response);
             _loadingEpg = false;
           });
         }
       }
     } catch (e) {
-      if (mounted) {
+      if (mounted && identical(_selectedChannel, ch)) {
         setState(() {
           _loadingEpg = false;
-          _epgError = e.toString();
+          _epgError = AuthedHttp.describe(e);
         });
       }
     }
@@ -460,13 +462,30 @@ class _EpgGuideViewState extends ConsumerState<_EpgGuideView>
                                   )
                                 : _epgError.isNotEmpty
                                 ? Center(
-                                    child: Text(
-                                      'Erreur EPG : $_epgError',
-                                      style: AppTheme.body(
-                                        color: AppColors.error,
-                                        fontSize: 13,
-                                      ),
-                                      textAlign: TextAlign.center,
+                                    child: Column(
+                                      mainAxisSize: MainAxisSize.min,
+                                      children: [
+                                        Text(
+                                          'Guide indisponible : $_epgError',
+                                          style: AppTheme.body(
+                                            color: AppColors.error,
+                                            fontSize: 13,
+                                          ),
+                                          textAlign: TextAlign.center,
+                                        ),
+                                        const SizedBox(height: 12),
+                                        OutlinedButton.icon(
+                                          icon: const Icon(
+                                            Icons.refresh,
+                                            size: 18,
+                                          ),
+                                          label: const Text('Réessayer'),
+                                          onPressed: _selectedChannel == null
+                                              ? null
+                                              : () =>
+                                                    _loadEpg(_selectedChannel!),
+                                        ),
+                                      ],
                                     ),
                                   )
                                 : _programmes.isEmpty
@@ -935,7 +954,7 @@ class _RecordingsListViewState extends ConsumerState<_RecordingsListView> {
       // de remplacer l'écran par une erreur transitoire.
       if (!silent) {
         setState(() {
-          _error = '$e';
+          _error = AuthedHttp.describe(e);
           _isLoading = false;
         });
       }
@@ -1476,6 +1495,10 @@ class _SeasonPassesViewState extends State<_SeasonPassesView> {
   List<dynamic> _passes = [];
   bool _isLoading = true;
 
+  /// Chargement en échec : sans lui la liste paraissait vide et invitait à
+  /// recréer des enregistrements qui existaient déjà.
+  String? _error;
+
   @override
   void initState() {
     super.initState();
@@ -1483,19 +1506,27 @@ class _SeasonPassesViewState extends State<_SeasonPassesView> {
   }
 
   Future<void> _loadPasses() async {
-    setState(() => _isLoading = true);
+    setState(() {
+      _isLoading = true;
+      _error = null;
+    });
     try {
       final r = await AuthedHttp.get(Uri.parse('/api/season-passes'));
-      if (r.statusCode == 200) {
-        setState(() {
-          _passes = json.decode(r.body);
-          _isLoading = false;
-        });
-      } else {
-        setState(() => _isLoading = false);
-      }
-    } catch (_) {
-      setState(() => _isLoading = false);
+      if (!mounted) return;
+      setState(() {
+        if (r.statusCode == 200) {
+          _passes = json.decode(r.body) as List<dynamic>;
+        } else {
+          _error = AuthedHttp.failure(r);
+        }
+        _isLoading = false;
+      });
+    } catch (e) {
+      if (!mounted) return;
+      setState(() {
+        _error = AuthedHttp.describe(e);
+        _isLoading = false;
+      });
     }
   }
 
@@ -1661,6 +1692,27 @@ class _SeasonPassesViewState extends State<_SeasonPassesView> {
           Expanded(
             child: _isLoading
                 ? const Center(child: CircularProgressIndicator())
+                : _error != null
+                ? Center(
+                    child: Column(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        Text(
+                          'Impossible de charger les enregistrements récurrents',
+                          style: AppTheme.body(
+                            fontSize: 15,
+                            color: AppColors.error,
+                          ),
+                        ),
+                        const SizedBox(height: 12),
+                        OutlinedButton.icon(
+                          icon: const Icon(Icons.refresh, size: 18),
+                          label: const Text('Réessayer'),
+                          onPressed: _loadPasses,
+                        ),
+                      ],
+                    ),
+                  )
                 : _passes.isEmpty
                 ? Center(
                     child: Column(
@@ -1853,7 +1905,7 @@ class _AutoNbaViewState extends State<_AutoNbaView> {
     } catch (e) {
       if (!mounted) return;
       setState(() {
-        _error = '$e';
+        _error = AuthedHttp.describe(e);
         _isLoading = false;
       });
     }

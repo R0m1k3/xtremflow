@@ -294,7 +294,7 @@ class _MobileSeriesDetailScreenState
 
     return InkWell(
       onTap: () {
-        ref.read(watchHistoryProvider.notifier).markEpisodeWatched(episodeKey);
+        final history = ref.read(watchHistoryProvider.notifier);
         Navigator.push(
           context,
           MaterialPageRoute(
@@ -304,6 +304,7 @@ class _MobileSeriesDetailScreenState
               playlist: widget.playlist,
               streamType: StreamType.series,
               containerExtension: episode.containerExtension ?? 'mkv',
+              onWatched: (_) => history.markEpisodeWatched(episodeKey),
             ),
           ),
         );

@@ -30,4 +30,21 @@ void main() {
     expect(steppedVolume(1.0, 1), 1.0);
     expect(steppedVolume(0.3, 1), 0.4);
   });
+
+  test('« vu » : seulement en fin de film', () {
+    expect(reachedEnd(position: 10, reportedDuration: 6000), isFalse);
+    expect(reachedEnd(position: 5500, reportedDuration: 6000), isTrue);
+    // Durée du catalogue prioritaire sur celle, grandissante, d'un flux converti.
+    expect(
+      reachedEnd(position: 40, reportedDuration: 42, knownDuration: 6000),
+      isFalse,
+    );
+    expect(
+      reachedEnd(position: 5600, reportedDuration: 5602, knownDuration: 6000),
+      isTrue,
+    );
+    // Sans durée connue, un flux court ne prouve rien.
+    expect(reachedEnd(position: 40, reportedDuration: 42), isFalse);
+    expect(reachedEnd(position: 1, reportedDuration: 0), isFalse);
+  });
 }

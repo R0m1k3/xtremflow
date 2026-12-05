@@ -1,5 +1,10 @@
+import 'package:flutter/foundation.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+
+import '../../../core/services/playlist_scope.dart';
+
 import 'package:shared_preferences/shared_preferences.dart';
+
 import 'dart:convert';
 
 /// Playback position state - tracks resume positions for movies and episodes
@@ -7,16 +12,10 @@ class PlaybackPositions {
   /// Map of content ID to position in seconds (for movies: streamId, for episodes: seriesId_seasonNum_episodeNum)
   final Map<String, double> positions;
 
-  const PlaybackPositions({
-    this.positions = const {},
-  });
+  const PlaybackPositions({this.positions = const {}});
 
-  PlaybackPositions copyWith({
-    Map<String, double>? positions,
-  }) {
-    return PlaybackPositions(
-      positions: positions ?? this.positions,
-    );
+  PlaybackPositions copyWith({Map<String, double>? positions}) {
+    return PlaybackPositions(positions: positions ?? this.positions);
   }
 
   /// Get saved position for a content (returns 0 if not found)
@@ -28,59 +27,74 @@ class PlaybackPositions {
 
 /// Playback positions notifier with persistence
 class PlaybackPositionsNotifier extends StateNotifier<PlaybackPositions> {
-  static const String _storageKey = 'playback_positions';
-  
+  static const String storageKey = 'playback_positions';
+
   SharedPreferences? _prefs;
-  bool _initialized = false;
+  late final void Function() _unsubscribe;
 
   PlaybackPositionsNotifier() : super(const PlaybackPositions()) {
+    _unsubscribe = onPlaylistChange(_loadPositions);
     _loadPositions();
   }
 
+  /// Positions de l'IPTV active ([PlaylistScope]).
+  String get _storageKey =>
+      PlaylistScope.key(storageKey, PlaylistScope.current.value);
+
   Future<void> _loadPositions() async {
-    if (_initialized) return;
-    
+    final playlist = PlaylistScope.current.value;
     try {
-      _prefs = await SharedPreferences.getInstance();
-      
-      final positionsJson = _prefs?.getString(_storageKey);
-      
-      if (positionsJson != null) {
-        final decoded = jsonDecode(positionsJson) as Map<String, dynamic>;
-        final positions = decoded.map((key, value) => 
-          MapEntry(key, (value as num).toDouble()),
-        );
-        
-        state = PlaybackPositions(positions: positions);
-        print('Playback positions loaded: ${positions.length} entries');
-      }
-      
-      _initialized = true;
+      final prefs = _prefs ??= await SharedPreferences.getInstance();
+      await PlaylistScope.adoptLegacy(prefs, storageKey, playlist);
+      if (!mounted || playlist != PlaylistScope.current.value) return;
+
+      final positionsJson = prefs.getString(_storageKey);
+      final decoded = positionsJson == null
+          ? const <String, dynamic>{}
+          : jsonDecode(positionsJson) as Map<String, dynamic>;
+      state = PlaybackPositions(
+        positions: decoded.map(
+          (key, value) => MapEntry(key, (value as num).toDouble()),
+        ),
+      );
     } catch (e) {
-      print('Error loading playback positions: $e');
+      debugPrint('Positions de reprise illisibles : $e');
     }
   }
 
   Future<void> _savePositions() async {
+    final key = _storageKey;
+    final encoded = jsonEncode(state.positions);
     try {
       _prefs ??= await SharedPreferences.getInstance();
-      await _prefs?.setString(_storageKey, jsonEncode(state.positions));
+      await _prefs?.setString(key, encoded);
     } catch (e) {
-      print('Error saving playback positions: $e');
+      debugPrint('Positions de reprise non enregistrées : $e');
     }
   }
 
+  @override
+  void dispose() {
+    _unsubscribe();
+    super.dispose();
+  }
+
   /// Save position for a content
-  void savePosition(String contentId, double positionSeconds, double durationSeconds) {
+  void savePosition(
+    String contentId,
+    double positionSeconds,
+    double durationSeconds,
+  ) {
     // Don't save if less than 30 seconds in or more than 95% complete
-    if (positionSeconds < 30 || (durationSeconds > 0 && positionSeconds / durationSeconds > 0.95)) {
+    if (positionSeconds < 30 ||
+        (durationSeconds > 0 && positionSeconds / durationSeconds > 0.95)) {
       // If 95% complete, remove any saved position (mark as fully watched)
       if (durationSeconds > 0 && positionSeconds / durationSeconds > 0.95) {
         clearPosition(contentId);
       }
       return;
     }
-    
+
     final newPositions = Map<String, double>.from(state.positions);
     newPositions[contentId] = positionSeconds;
     state = state.copyWith(positions: newPositions);
@@ -117,5 +131,5 @@ class PlaybackPositionsNotifier extends StateNotifier<PlaybackPositions> {
 /// Provider for playback positions
 final playbackPositionsProvider =
     StateNotifierProvider<PlaybackPositionsNotifier, PlaybackPositions>((ref) {
-  return PlaybackPositionsNotifier();
-});
+      return PlaybackPositionsNotifier();
+    });

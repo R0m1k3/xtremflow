@@ -26,3 +26,22 @@ double steppedVolume(double volume, int steps) {
   final tenths = (volume * 10).round() + steps;
   return tenths.clamp(0, 10) / 10;
 }
+
+/// Le film ou l'épisode a-t-il été regardé jusqu'au bout (générique compris
+/// dans la marge) ? [knownDuration] vient du catalogue, [reportedDuration]
+/// du lecteur.
+///
+/// La durée du lecteur seule ne suffit qu'au-delà de cinq minutes : celle
+/// d'un flux converti grandit avec la lecture et collerait à la position
+/// dès la première seconde.
+bool reachedEnd({
+  required double position,
+  required double reportedDuration,
+  double? knownDuration,
+}) {
+  final known = knownDuration ?? 0;
+  final total = known > 0 ? known : reportedDuration;
+  if (!total.isFinite || total <= 0) return false;
+  if (known <= 0 && total < 300) return false;
+  return position >= total * 0.9;
+}

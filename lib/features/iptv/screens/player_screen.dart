@@ -44,7 +44,13 @@ class PlayerScreen extends ConsumerStatefulWidget {
     this.channels,
     this.startTime,
     this.duration,
+    this.onWatched,
   });
+
+  /// Appelé une fois par film ou épisode regardé jusqu'au bout, avec son
+  /// identifiant. « Vu » était coché dès le lancement, même pour dix
+  /// secondes de lecture.
+  final void Function(String streamId)? onWatched;
 
   /// Adresse de la dernière iframe demandée. Les tests la lisent : en test,
   /// Flutter ne crée pas les vues de plateforme, donc aucune iframe.
@@ -188,6 +194,27 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen> {
   String get _positionKey => widget.streamType == StreamType.recording
       ? 'rec_${widget.streamId}'
       : widget.streamId;
+
+  /// Identifiant du contenu à l'écran (la liste permet de zapper).
+  String get _currentStreamId {
+    final list = widget.channels;
+    if (list != null && _currentIndex >= 0 && _currentIndex < list.length) {
+      try {
+        final item = list[_currentIndex];
+        final id = (item.streamId ?? item.id ?? '').toString();
+        if (id.isNotEmpty) return id;
+      } catch (_) {}
+    }
+    return widget.streamId;
+  }
+
+  final Set<String> _watchedReported = {};
+
+  void _reportWatched() {
+    if (widget.streamType == StreamType.live) return;
+    final id = _currentStreamId;
+    if (_watchedReported.add(id)) widget.onWatched?.call(id);
+  }
 
   /// La position peut-elle avoir un sens (barre de progression, reprise) ?
   bool get _isSeekable => widget.streamType != StreamType.live;
@@ -435,6 +462,13 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen> {
           ref
               .read(playbackPositionsProvider.notifier)
               .savePosition(_positionKey, currentTime, duration);
+          if (reachedEnd(
+            position: currentTime,
+            reportedDuration: duration,
+            knownDuration: widget.duration?.inSeconds.toDouble(),
+          )) {
+            _reportWatched();
+          }
         }
       } else if (type == 'seek_out_of_range') {
         // Cible hors de la zone déjà transcodée : seul un redémarrage du
@@ -443,6 +477,7 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen> {
         if (target != null) _restartAt(target);
       } else if (type == 'playback_ended') {
         setState(() => _isPlaying = false);
+        _reportWatched();
         ref
             .read(playbackPositionsProvider.notifier)
             .clearPosition(_positionKey);

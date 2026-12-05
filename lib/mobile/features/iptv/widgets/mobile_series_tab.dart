@@ -12,6 +12,7 @@ import '../screens/mobile_series_detail_screen.dart';
 import '../../../../core/theme/app_theme.dart';
 import 'mobile_live_tv_tab.dart' show MobileSearchField;
 import 'mobile_movies_tab.dart' show MobilePosterTile;
+import '../../../../features/iptv/widgets/catalogue_notice.dart';
 
 class MobileSeriesTab extends ConsumerStatefulWidget {
   final PlaylistConfig playlist;
@@ -28,9 +29,14 @@ class _MobileSeriesTabState extends ConsumerState<MobileSeriesTab> {
   List<Series>? _searchResults;
   String _searchQuery = '';
   bool _isLoading = false;
+
+  /// Dernier chargement en échec : affiché avec « Réessayer », et le
+  /// défilement ne relance plus la requête en boucle.
+  String? _loadError;
   bool _isSearching = false;
   bool _hasMore = true;
   int _currentOffset = 0;
+
   /// Incrémenté quand le filtre change : une page encore en route pour
   /// l'ancien filtre est ignorée.
   int _generation = 0;
@@ -116,12 +122,13 @@ class _MobileSeriesTabState extends ConsumerState<MobileSeriesTab> {
       _currentOffset = 0;
       _hasMore = true;
       _isLoading = false;
+      _loadError = null;
     });
     _loadMoreSeries();
   }
 
   Future<void> _loadMoreSeries() async {
-    if (_isLoading || !_hasMore || !mounted) return;
+    if (_isLoading || !_hasMore || !mounted || _loadError != null) return;
 
     setState(() => _isLoading = true);
 
@@ -144,10 +151,17 @@ class _MobileSeriesTabState extends ConsumerState<MobileSeriesTab> {
         });
       }
     } catch (e) {
-      if (mounted) {
-        setState(() => _isLoading = false);
-      }
+      if (!mounted) return;
+      setState(() {
+        _isLoading = false;
+        _loadError = 'Impossible de charger les séries. Vérifiez la connexion.';
+      });
     }
+  }
+
+  void _retryLoad() {
+    setState(() => _loadError = null);
+    _loadMoreSeries();
   }
 
   String? _formatRating(String? rating) {
@@ -181,12 +195,12 @@ class _MobileSeriesTabState extends ConsumerState<MobileSeriesTab> {
   @override
   Widget build(BuildContext context) {
     final settings = ref.watch(iptvSettingsProvider);
-    ref.listen(
-      iptvSettingsProvider.select((s) => s.seriesKeywords.join(',')),
-      (previous, next) {
-        if (previous != next) _reloadCatalogue();
-      },
-    );
+    ref.listen(iptvSettingsProvider.select((s) => s.seriesKeywords.join(',')), (
+      previous,
+      next,
+    ) {
+      if (previous != next) _reloadCatalogue();
+    });
 
     List<Series> displaySeries;
     if (_searchQuery.isNotEmpty && _searchResults != null) {
@@ -206,7 +220,9 @@ class _MobileSeriesTabState extends ConsumerState<MobileSeriesTab> {
             id: s.seriesId.toString(),
             title: s.name,
             imageUrl: _getProxiedImageUrl(s.cover, ref),
-            subtitle: s.rating != null ? 'Note ${_formatRating(s.rating)}' : null,
+            subtitle: s.rating != null
+                ? 'Note ${_formatRating(s.rating)}'
+                : null,
             onMoreInfo: () => _openSeries(s),
           ),
         )
@@ -296,6 +312,17 @@ class _MobileSeriesTabState extends ConsumerState<MobileSeriesTab> {
               },
             ),
           ),
+
+          if (_loadError != null && _searchResults == null)
+            SliverToBoxAdapter(
+              child: CatalogueNotice(message: _loadError!, onRetry: _retryLoad),
+            )
+          else if (!_isLoading && !_isSearching && displaySeries.isEmpty)
+            SliverToBoxAdapter(
+              child: CatalogueNotice(
+                message: _searchResults != null ? 'Aucune série ne correspond' : 'Aucune série : vérifiez le filtre des catégories dans Réglages.',
+              ),
+            ),
 
           if (_isLoading)
             const SliverToBoxAdapter(

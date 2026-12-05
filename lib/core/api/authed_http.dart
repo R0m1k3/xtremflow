@@ -4,6 +4,7 @@ import 'dart:html' as html;
 
 import 'package:http/http.dart' as http;
 
+import '../services/playlist_scope.dart';
 import 'session_events.dart';
 
 /// Client HTTP authentifié pour les routes `/api/*` protégées.
@@ -42,6 +43,7 @@ class AuthedHttp {
   static void usePlaylist(String id, {Map<String, dynamic>? json}) {
     if (id.isEmpty) return;
     _currentPlaylistId = id;
+    PlaylistScope.current.value = id;
     if (json != null) {
       try {
         html.window.localStorage['selected_playlist'] = jsonEncode(json);

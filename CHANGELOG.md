@@ -2,6 +2,14 @@
 
 ## Non publié
 
+### 🧭 Écrans qui disent ce qui se passe
+- **Favoris, reprises de lecture et « vu » rangés par IPTV** : ils étaient communs à toutes les IPTV, si bien que le favori n° 1234 de l'une marquait la chaîne n° 1234 de l'autre. Les données existantes sont reprises par chaque IPTV à sa première ouverture, rien n'est perdu
+- **« Vu » coché à la fin du film ou de l'épisode** (90 % de la durée), plus dès le lancement
+- **Films et Séries** (web et mobile) : une grille vide dit pourquoi (« Aucun film ne correspond », filtre des catégories) et un chargement en échec propose **Réessayer** au lieu d'un écran noir ; le défilement ne relance plus la requête en boucle après un échec
+- **Guide TV** : changer vite de chaîne n'affiche plus le programme de la précédente sous le nom de la nouvelle ; erreur lisible avec Réessayer
+- **Récurrents** : un chargement en échec ne ressemble plus à une liste vide
+- Plus de mise à jour d'un écran déjà fermé après une réponse tardive (fiche série)
+
 ### 🔌 Session et réseau
 - **Session expirée : retour à l'écran de connexion** avec le message « Session expirée, reconnectez-vous ». L'appli restait ouverte sur des écrans vides ou des « Erreur 401 »
 - **Une coupure de réseau ne déconnecte plus** : au chargement de la page, le jeton n'est effacé que si le serveur le refuse ; sinon la vérification est retentée

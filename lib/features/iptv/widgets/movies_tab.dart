@@ -18,6 +18,7 @@ import '../providers/xtream_provider.dart';
 import '../providers/settings_provider.dart';
 import '../screens/player_screen.dart';
 import 'live_widgets.dart' show SectionTitle;
+import 'catalogue_notice.dart';
 
 class MoviesTab extends ConsumerStatefulWidget {
   final PlaylistConfig playlist;
@@ -38,6 +39,10 @@ class _MoviesTabState extends ConsumerState<MoviesTab> {
   List<Movie>? _searchResults;
   String _searchQuery = '';
   bool _isLoading = false;
+
+  /// Dernier chargement en échec : affiché avec « Réessayer », et le
+  /// défilement ne relance plus la requête en boucle.
+  String? _loadError;
   bool _isSearching = false;
   bool _hasMore = true;
   int _currentOffset = 0;
@@ -136,12 +141,13 @@ class _MoviesTabState extends ConsumerState<MoviesTab> {
       _currentOffset = 0;
       _hasMore = true;
       _isLoading = false;
+      _loadError = null;
     });
     _loadMoreMovies();
   }
 
   Future<void> _loadMoreMovies() async {
-    if (_isLoading || !_hasMore) return;
+    if (_isLoading || !_hasMore || _loadError != null) return;
 
     setState(() {
       _isLoading = true;
@@ -155,7 +161,7 @@ class _MoviesTabState extends ConsumerState<MoviesTab> {
         limit: _pageSize,
         keywords: ref.read(iptvSettingsProvider).moviesKeywords,
       );
-      if (generation != _generation) return;
+      if (generation != _generation || !mounted) return;
 
       setState(() {
         _movies.addAll(newMovies);
@@ -164,15 +170,17 @@ class _MoviesTabState extends ConsumerState<MoviesTab> {
         _isLoading = false;
       });
     } catch (e) {
+      if (!mounted) return;
       setState(() {
         _isLoading = false;
+        _loadError = 'Impossible de charger les films. Vérifiez la connexion.';
       });
-      if (mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(content: Text('Impossible de charger les films : $e')),
-        );
-      }
     }
+  }
+
+  void _retryLoad() {
+    setState(() => _loadError = null);
+    _loadMoreMovies();
   }
 
   String? _formatRating(String? rating) {
@@ -193,7 +201,7 @@ class _MoviesTabState extends ConsumerState<MoviesTab> {
   }
 
   Future<void> _playMovie(Movie movie) async {
-    ref.read(watchHistoryProvider.notifier).markMovieWatched(movie.streamId);
+    final history = ref.read(watchHistoryProvider.notifier);
 
     Duration? movieDuration;
     if (movie.durationSecs != null && movie.durationSecs! > 0) {
@@ -226,6 +234,7 @@ class _MoviesTabState extends ConsumerState<MoviesTab> {
           containerExtension: movie.containerExtension ?? 'mp4',
           duration: movieDuration,
           startTime: resumeAt,
+          onWatched: history.markMovieWatched,
         ),
       ),
     );
@@ -404,6 +413,17 @@ class _MoviesTabState extends ConsumerState<MoviesTab> {
           ),
 
           // Loader
+          if (_loadError != null && _searchResults == null)
+            SliverToBoxAdapter(
+              child: CatalogueNotice(message: _loadError!, onRetry: _retryLoad),
+            )
+          else if (!_isLoading && !_isSearching && displayMovies.isEmpty)
+            SliverToBoxAdapter(
+              child: CatalogueNotice(
+                message: _searchResults != null ? 'Aucun film ne correspond' : 'Aucun film : vérifiez le filtre des catégories dans Réglages.',
+              ),
+            ),
+
           if (_isLoading)
             const SliverToBoxAdapter(
               child: Padding(
