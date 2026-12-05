@@ -2,6 +2,13 @@
 
 ## Non publié
 
+### ⚡ Performance
+- **Démarrage plus léger** : Films, Séries, Enregistrements et Réglages ne chargent leurs données qu'à leur première ouverture (web et mobile) ; un onglet ouvert garde sa position, sa recherche et son état
+- **Rien ne tourne en cachette** : le suivi des enregistrements et les carrousels s'arrêtent quand leur onglet n'est pas à l'écran ou que la page du navigateur est cachée, et reprennent au retour (les enregistrements se rafraîchissent aussitôt) ; l'aperçu muet du Direct rend sa connexion quand la page est cachée
+- **Recherche fluide dans le Direct et le Guide TV** : le filtrage attend la fin de la frappe (≈ 250 ms) et n'est plus refait à chaque image, même avec 57 000 chaînes
+- **Catalogues volumineux** : plus d'écriture dans le stockage du navigateur au-delà de 2 Mo (elle échouait de toute façon) et les caches des autres IPTV ne sont plus effacés ; le cache mémoire d'une heure est conservé
+- **Moins de reconstructions** : les écrans ne se redessinent plus pour un réglage qui ne les concerne pas, et les réglages ne sont plus rechargés à chaque changement d'état de la connexion
+
 ### 🧭 Écrans qui disent ce qui se passe
 - **Favoris, reprises de lecture et « vu » rangés par IPTV** : ils étaient communs à toutes les IPTV, si bien que le favori n° 1234 de l'une marquait la chaîne n° 1234 de l'autre. Les données existantes sont reprises par chaque IPTV à sa première ouverture, rien n'est perdu
 - **« Vu » coché à la fin du film ou de l'épisode** (90 % de la durée), plus dès le lancement

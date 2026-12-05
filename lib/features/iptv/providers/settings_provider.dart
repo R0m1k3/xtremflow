@@ -521,8 +521,9 @@ class IptvSettingsNotifier extends StateNotifier<IptvSettings> {
 /// Provider for IPTV settings
 final iptvSettingsProvider =
     StateNotifierProvider<IptvSettingsNotifier, IptvSettings>((ref) {
-  // Watch auth provider to re-fetch settings on login/logout
-  // We just watch it to ensure the provider tree updates, but the listener above handles logic
-  ref.watch(authProvider);
+  // Recréé (donc rechargé depuis l'API) seulement quand l'utilisateur change :
+  // connexion, déconnexion, autre compte. Les autres changements d'état
+  // d'authentification (chargement, message d'erreur) ne le touchent plus.
+  ref.watch(authProvider.select((a) => a.currentUser?.id));
   return IptvSettingsNotifier(ref);
 });

@@ -280,7 +280,10 @@ class _MoviesTabState extends ConsumerState<MoviesTab> {
 
   @override
   Widget build(BuildContext context) {
-    final settings = ref.watch(iptvSettingsProvider);
+    // On ne se reconstruit que si le filtre Films change ; la valeur lue est la
+    // plus récente.
+    ref.watch(iptvSettingsProvider.select((s) => s.moviesCategoryFilter));
+    final settings = ref.read(iptvSettingsProvider);
     ref.listen(iptvSettingsProvider.select((s) => s.moviesKeywords.join(',')), (
       previous,
       next,

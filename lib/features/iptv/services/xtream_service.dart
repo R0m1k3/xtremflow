@@ -12,6 +12,7 @@ import '../models/xtream_models.dart' as xm;
 import '../utils/catalogue.dart';
 import '../../../core/api/authed_http.dart';
 import '../../../core/api/session_events.dart';
+import '../../../core/services/cache_service.dart';
 
 /// Limiteur de concurrence minimal (pas de dépendance supplémentaire).
 class _Semaphore {
@@ -344,30 +345,25 @@ class XtreamService {
     }
   }
 
-  /// Met le catalogue en cache, en cédant la place plutôt qu'en saturant.
+  /// Persiste dans `localStorage` les petites entrées seulement.
   ///
-  /// Un catalogue pèse plusieurs mégaoctets et il y en a un par IPTV : à deux
-  /// playlists, le quota du navigateur était atteint. L'erreur était avalée
-  /// ici, mais le stockage restait plein — et toute autre écriture échouait
-  /// à son tour, à commencer par celle de l'IPTV sélectionnée, bien plus
-  /// importante que ce cache. On purge donc les catalogues des autres IPTV
-  /// avant de réessayer, puis on renonce : ils se rechargent depuis le
-  /// serveur, le choix d'IPTV, lui, ne se devine pas.
+  /// Un catalogue complet pèse plusieurs dizaines de mégaoctets : il dépasse
+  /// le quota du navigateur (~5 Mo) et l'écriture échouait à chaque fois, après
+  /// avoir purgé les caches des autres IPTV pour rien. Les gros catalogues
+  /// restent donc dans le cache mémoire (1 h, `_catalogues`) et ne touchent
+  /// plus au stockage ; on n'efface jamais l'entrée d'une autre IPTV.
   void _saveToLocalCache(String key, Map<String, dynamic> data) {
     if (!kIsWeb) return;
+    // Avant d'encoder 77 Mo de JSON pour rien : on compte les éléments.
+    var count = 0;
+    for (final v in data.values) {
+      if (v is List) count += v.length;
+    }
+    if (!LocalStoragePolicy.mayFitByCount(count)) return;
     final storageKey = 'xtream_cache_${_currentPlaylist?.id}_$key';
-    final jsonStr = jsonEncode(data);
     try {
-      html.window.localStorage[storageKey] = jsonStr;
-      return;
-    } catch (_) {}
-    try {
-      final stale = html.window.localStorage.keys
-          .where((k) => k.startsWith('xtream_cache_') && k != storageKey)
-          .toList();
-      for (final k in stale) {
-        html.window.localStorage.remove(k);
-      }
+      final jsonStr = jsonEncode(data);
+      if (!LocalStoragePolicy.fits(jsonStr.length)) return;
       html.window.localStorage[storageKey] = jsonStr;
     } catch (e) {
       debugPrint('Error saving to local cache ($key): $e');

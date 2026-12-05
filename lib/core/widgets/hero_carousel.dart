@@ -2,6 +2,7 @@ import 'dart:async';
 
 import 'package:flutter/material.dart';
 
+import '../navigation/page_visibility.dart';
 import '../theme/app_colors.dart';
 import '../theme/app_theme.dart';
 
@@ -52,10 +53,16 @@ class _HeroCarouselState extends State<HeroCarousel>
   int _currentIndex = 0;
   Timer? _timer;
 
+  /// Souris sur le carrousel (défilement suspendu) et onglet à l'écran
+  /// (`TickerMode` : un onglet caché d'un `IndexedStack` est désactivé).
+  bool _hovered = false;
+  bool _onScreen = true;
+
   @override
   void initState() {
     super.initState();
     _pageController = PageController(initialPage: 0, viewportFraction: 1.0);
+    pageVisible.addListener(_syncAutoPlay);
 
     // Starts visible: the first slide shows its title and buttons at once.
     _fadeController = AnimationController(
@@ -70,7 +77,26 @@ class _HeroCarouselState extends State<HeroCarousel>
   }
 
   @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    _onScreen = TickerMode.valuesOf(context).enabled;
+    _syncAutoPlay();
+  }
+
+  /// Le défilement ne tourne que si l'onglet est à l'écran, la page du
+  /// navigateur visible et la souris ailleurs.
+  void _syncAutoPlay() {
+    final run = widget.autoPlay && !_hovered && _onScreen && pageVisible.value;
+    if (run) {
+      if (_timer == null) _startAutoPlay();
+    } else {
+      _stopAutoPlay();
+    }
+  }
+
+  @override
   void dispose() {
+    pageVisible.removeListener(_syncAutoPlay);
     _pageController.dispose();
     _fadeController.dispose();
     _timer?.cancel();
@@ -102,11 +128,13 @@ class _HeroCarouselState extends State<HeroCarousel>
     final current =
         widget.items[_currentIndex.clamp(0, widget.items.length - 1)];
     return MouseRegion(
-      onEnter: (_) => _stopAutoPlay(),
+      onEnter: (_) {
+        _hovered = true;
+        _syncAutoPlay();
+      },
       onExit: (_) {
-        if (widget.autoPlay) {
-          _startAutoPlay();
-        }
+        _hovered = false;
+        _syncAutoPlay();
       },
       child: SizedBox(
         height: widget.height,

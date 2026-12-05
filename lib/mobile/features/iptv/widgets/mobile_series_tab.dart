@@ -194,7 +194,10 @@ class _MobileSeriesTabState extends ConsumerState<MobileSeriesTab> {
 
   @override
   Widget build(BuildContext context) {
-    final settings = ref.watch(iptvSettingsProvider);
+    // On ne se reconstruit que si le filtre Séries change ; la valeur lue est la
+    // plus récente.
+    ref.watch(iptvSettingsProvider.select((s) => s.seriesCategoryFilter));
+    final settings = ref.read(iptvSettingsProvider);
     ref.listen(iptvSettingsProvider.select((s) => s.seriesKeywords.join(',')), (
       previous,
       next,

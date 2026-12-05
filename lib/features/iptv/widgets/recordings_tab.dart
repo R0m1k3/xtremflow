@@ -10,6 +10,10 @@ import '../../../core/api/recording_requests.dart';
 import '../../../core/api/channel_logo.dart';
 import '../../../core/models/iptv_models.dart';
 import '../../../core/models/playlist_config.dart';
+import '../../../core/navigation/tab_activity.dart';
+import '../../../core/utils/channel_filter.dart';
+import '../../../core/utils/debouncer.dart';
+import '../../../core/utils/memo.dart';
 import '../../../core/theme/app_colors.dart';
 import '../../../core/theme/glass.dart';
 import '../../../core/widgets/app_dialog.dart';
@@ -164,16 +168,35 @@ class _EpgGuideViewState extends ConsumerState<_EpgGuideView>
   final TextEditingController _searchCtrl = TextEditingController();
   String _searchQuery = '';
 
+  /// Anti-rebond de la saisie et résultat mémorisé : le catalogue peut compter
+  /// 57 000 chaînes, on ne le parcourt que si la requête ou la liste change.
+  final Debouncer _searchDebounce = Debouncer();
+  final Memo<List<Channel>> _visibleMemo = Memo();
+
   @override
   void initState() {
     super.initState();
-    _searchCtrl.addListener(
-      () => setState(() => _searchQuery = _searchCtrl.text.toLowerCase()),
-    );
+    _searchCtrl.addListener(() {
+      final q = _searchCtrl.text.trim().toLowerCase();
+      if (q == _searchQuery) {
+        _searchDebounce.cancel();
+        return;
+      }
+      if (q.isEmpty) {
+        // Effacer la recherche est immédiat.
+        _searchDebounce.cancel();
+        setState(() => _searchQuery = '');
+        return;
+      }
+      _searchDebounce.run(() {
+        if (mounted) setState(() => _searchQuery = q);
+      });
+    });
   }
 
   @override
   void dispose() {
+    _searchDebounce.cancel();
     _searchCtrl.dispose();
     super.dispose();
   }
@@ -223,7 +246,10 @@ class _EpgGuideViewState extends ConsumerState<_EpgGuideView>
   @override
   Widget build(BuildContext context) {
     super.build(context);
-    final settings = ref.watch(iptvSettingsProvider);
+    // On ne se reconstruit que si le filtre Direct change ; la valeur lue est la
+    // plus récente.
+    ref.watch(iptvSettingsProvider.select((s) => s.liveTvCategoryFilter));
+    final settings = ref.read(iptvSettingsProvider);
     final channelsAsync = ref.watch(
       liveChannelsByPlaylistProvider(widget.playlist),
     );
@@ -250,10 +276,13 @@ class _EpgGuideViewState extends ConsumerState<_EpgGuideView>
           final channelsInCategory = groupedChannels[_selectedCategory] ?? [];
           final visibleChannels = _searchQuery.isEmpty
               ? channelsInCategory
-              : groupedChannels.values
-                    .expand((l) => l)
-                    .where((c) => c.name.toLowerCase().contains(_searchQuery))
-                    .toList();
+              : _visibleMemo.get(
+                  [groupedChannels, _searchQuery],
+                  () => filterChannelsByName(
+                    groupedChannels.values.expand((l) => l),
+                    _searchQuery,
+                  ),
+                );
 
           return Row(
             crossAxisAlignment: CrossAxisAlignment.start,
@@ -894,12 +923,14 @@ class _RecordingsListViewState extends ConsumerState<_RecordingsListView> {
   void initState() {
     super.initState();
     recordingsRefreshBus.addListener(_onExternalChange);
+    tabActivityChanges.addListener(_onActivityChange);
     _fetchRecordings();
   }
 
   @override
   void dispose() {
     recordingsRefreshBus.removeListener(_onExternalChange);
+    tabActivityChanges.removeListener(_onActivityChange);
     _pollTimer?.cancel();
     super.dispose();
   }
@@ -909,6 +940,21 @@ class _RecordingsListViewState extends ConsumerState<_RecordingsListView> {
     _fetchRecordings(silent: true);
   }
 
+  /// Index de l'onglet Enregistrements dans le tableau de bord.
+  static const _tabIndex = 3;
+
+  /// Onglet caché ou page du navigateur cachée : plus d'interrogation ;
+  /// au retour, rafraîchissement immédiat (qui relance la minuterie).
+  void _onActivityChange() {
+    if (!mounted) return;
+    if (isTabActive(_tabIndex)) {
+      _fetchRecordings(silent: true);
+    } else {
+      _pollTimer?.cancel();
+      _pollTimer = null;
+    }
+  }
+
   bool get _hasActiveOrPending => _recordings.any((rec) {
     final status = rec is Map ? rec['status'] as String? : null;
     return status == 'recording' || status == 'scheduled';
@@ -916,6 +962,8 @@ class _RecordingsListViewState extends ConsumerState<_RecordingsListView> {
 
   void _scheduleNextPoll() {
     _pollTimer?.cancel();
+    _pollTimer = null;
+    if (!isTabActive(_tabIndex)) return;
     _pollTimer = Timer(
       _hasActiveOrPending ? _activeInterval : _idleInterval,
       () => _fetchRecordings(silent: true),

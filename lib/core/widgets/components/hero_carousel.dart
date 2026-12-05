@@ -3,6 +3,7 @@ import 'dart:async';
 import 'package:flutter/material.dart';
 import 'package:cached_network_image/cached_network_image.dart';
 
+import '../../navigation/page_visibility.dart';
 import '../../theme/app_colors.dart';
 import '../../theme/app_theme.dart';
 
@@ -25,17 +26,39 @@ class _HeroCarouselState extends State<HeroCarousel> {
   void initState() {
     super.initState();
     _pageController = PageController(viewportFraction: 0.9);
+    pageVisible.addListener(_syncAutoPlay);
     _startAutoPlay();
   }
 
   @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    // Un onglet caché d'un IndexedStack a ses animations coupées (TickerMode).
+    _onScreen = TickerMode.valuesOf(context).enabled;
+    _syncAutoPlay();
+  }
+
+  bool _onScreen = true;
+
+  /// Défilement arrêté onglet caché ou page du navigateur cachée.
+  void _syncAutoPlay() {
+    if (_onScreen && pageVisible.value) {
+      if (_timer == null) _startAutoPlay();
+    } else {
+      _stopAutoPlay();
+    }
+  }
+
+  @override
   void dispose() {
+    pageVisible.removeListener(_syncAutoPlay);
     _pageController.dispose();
     _stopAutoPlay();
     super.dispose();
   }
 
   void _startAutoPlay() {
+    _timer?.cancel();
     _timer = Timer.periodic(const Duration(seconds: 8), (timer) {
       if (_currentPage < widget.items.length - 1) {
         _currentPage++;
@@ -55,6 +78,7 @@ class _HeroCarouselState extends State<HeroCarousel> {
 
   void _stopAutoPlay() {
     _timer?.cancel();
+    _timer = null;
   }
 
   @override
