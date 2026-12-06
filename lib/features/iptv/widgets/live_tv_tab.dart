@@ -233,6 +233,25 @@ class _LiveTVTabState extends ConsumerState<LiveTVTab>
 
   // ─── Header ────────────────────────────────────────────────────────────────
 
+  bool _refreshing = false;
+
+  /// Bouton « Actualiser » : groupes et chaînes redemandés au fournisseur.
+  /// La liste affichée reste en place jusqu'à l'arrivée de la nouvelle.
+  Future<void> _refreshAll() async {
+    if (_refreshing) return;
+    setState(() => _refreshing = true);
+    ref.read(xtreamServiceProvider(widget.playlist)).markLiveStale();
+    ref.invalidate(liveChannelsByPlaylistProvider(widget.playlist));
+    ref.invalidate(liveGroupFreshProvider);
+    try {
+      await ref.read(liveChannelsByPlaylistProvider(widget.playlist).future);
+    } catch (_) {
+      // L'erreur s'affiche déjà à la place de la liste (« Réessayer »).
+    } finally {
+      if (mounted) setState(() => _refreshing = false);
+    }
+  }
+
   Widget _searchField() {
     return SizedBox(
       width: 340,
@@ -266,6 +285,13 @@ class _LiveTVTabState extends ConsumerState<LiveTVTab>
           if (leading != null) ...[leading, const SizedBox(width: 14)],
           Expanded(child: title),
           const SizedBox(width: 16),
+          _HeaderButton(
+            icon: Icons.refresh_rounded,
+            tooltip: _refreshing ? 'Actualisation…' : 'Actualiser les chaînes',
+            busy: _refreshing,
+            onPressed: _refreshAll,
+          ),
+          const SizedBox(width: 12),
           _searchField(),
         ],
       ),
@@ -454,7 +480,11 @@ class _LiveTVTabState extends ConsumerState<LiveTVTab>
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
           _header(
-            leading: _BackButton(onPressed: _back),
+            leading: _HeaderButton(
+              icon: Icons.arrow_back_rounded,
+              tooltip: 'Retour aux groupes (Échap)',
+              onPressed: _back,
+            ),
             title: Column(
               crossAxisAlignment: CrossAxisAlignment.start,
               mainAxisSize: MainAxisSize.min,
@@ -572,15 +602,25 @@ class _LiveTVTabState extends ConsumerState<LiveTVTab>
   }
 }
 
-class _BackButton extends StatelessWidget {
-  const _BackButton({required this.onPressed});
+class _HeaderButton extends StatelessWidget {
+  const _HeaderButton({
+    required this.icon,
+    required this.tooltip,
+    required this.onPressed,
+    this.busy = false,
+  });
 
+  final IconData icon;
+  final String tooltip;
   final VoidCallback onPressed;
+
+  /// Action en cours : petite roue à la place de l'icône.
+  final bool busy;
 
   @override
   Widget build(BuildContext context) {
     return Tooltip(
-      message: 'Retour aux groupes (Échap)',
+      message: tooltip,
       child: TVFocusable(
         paintsOwnFocus: true,
         scale: 1.0,
@@ -589,19 +629,27 @@ class _BackButton extends StatelessWidget {
         child: Builder(
           builder: (context) {
             final lit = TVFocusable.isFocused(context);
+            final color = lit ? AppColors.onFocus : AppColors.textPrimary;
             return AnimatedContainer(
               duration: AppTheme.durationFocus,
               curve: AppTheme.curveFocus,
               width: 44,
               height: 44,
+              alignment: Alignment.center,
               decoration: BoxDecoration(
                 color: lit ? AppColors.focusTop : AppColors.surfaceHigh,
                 borderRadius: BorderRadius.circular(12),
               ),
-              child: Icon(
-                Icons.arrow_back_rounded,
-                color: lit ? AppColors.onFocus : AppColors.textPrimary,
-              ),
+              child: busy
+                  ? SizedBox(
+                      width: 18,
+                      height: 18,
+                      child: CircularProgressIndicator(
+                        strokeWidth: 2,
+                        color: color,
+                      ),
+                    )
+                  : Icon(icon, color: color),
             );
           },
         ),

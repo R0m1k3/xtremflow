@@ -36,6 +36,25 @@ class _MobileLiveTVTabState extends ConsumerState<MobileLiveTVTab> {
   final Memo<List<Channel>> _favoritesMemo = Memo();
   final Memo<List<String>> _categoriesMemo = Memo();
 
+  bool _refreshing = false;
+
+  /// Bouton « Actualiser » : groupes et chaînes redemandés au fournisseur.
+  /// La liste affichée reste en place jusqu'à l'arrivée de la nouvelle.
+  Future<void> _refreshAll() async {
+    if (_refreshing) return;
+    setState(() => _refreshing = true);
+    ref.read(xtreamServiceProvider(widget.playlist)).markLiveStale();
+    ref.invalidate(liveChannelsByPlaylistProvider(widget.playlist));
+    ref.invalidate(liveGroupFreshProvider);
+    try {
+      await ref.read(liveChannelsByPlaylistProvider(widget.playlist).future);
+    } catch (_) {
+      // L'erreur s'affiche déjà à la place de la liste.
+    } finally {
+      if (mounted) setState(() => _refreshing = false);
+    }
+  }
+
   @override
   void initState() {
     super.initState();
@@ -233,6 +252,25 @@ class _MobileLiveTVTabState extends ConsumerState<MobileLiveTVTab> {
                             fontWeight: FontWeight.w600,
                           ),
                         ),
+                      ),
+                      IconButton(
+                        tooltip: _refreshing
+                            ? 'Actualisation…'
+                            : 'Actualiser les chaînes',
+                        onPressed: _refreshAll,
+                        icon: _refreshing
+                            ? const SizedBox(
+                                width: 20,
+                                height: 20,
+                                child: CircularProgressIndicator(
+                                  strokeWidth: 2,
+                                  color: AppColors.textSecondary,
+                                ),
+                              )
+                            : const Icon(
+                                Icons.refresh_rounded,
+                                color: AppColors.textSecondary,
+                              ),
                       ),
                       IconButton(
                         tooltip: _showFavoritesOnly
