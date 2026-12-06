@@ -269,11 +269,13 @@ class XtreamService {
   }
 
   /// Load categories mapping (category_id -> category_name)
-  Future<Map<String, String>> _getLiveCategories() async {
+  Future<Map<String, String>> _getLiveCategories({Options? options}) async {
     if (_currentPlaylist == null) throw Exception('No playlist configured');
 
     try {
-      final response = await _apiGet({'action': 'get_live_categories'});
+      final response = await _apiGet({
+        'action': 'get_live_categories',
+      }, options: options);
 
       final List<dynamic> categories = response.data as List<dynamic>;
       final Map<String, String> categoryMap = {};
@@ -293,6 +295,11 @@ class XtreamService {
     }
   }
 
+  /// Bouton « Actualiser » du Direct : le prochain chargement des chaînes
+  /// repasse par le fournisseur (groupes et chaînes) au lieu du cache.
+  bool _liveStale = false;
+  void markLiveStale() => _liveStale = true;
+
   /// Get all live TV channels grouped by category
   ///
   /// Returns a Map where key is category name and value is list of channels
@@ -300,6 +307,8 @@ class XtreamService {
     bool refresh = false,
   }) async {
     if (_currentPlaylist == null) throw Exception('No playlist configured');
+    refresh = refresh || _liveStale;
+    _liveStale = false;
 
     final options = refresh
         ? _cacheOptions
@@ -310,7 +319,7 @@ class XtreamService {
     try {
       // Parallelize categories and streams fetching
       final results = await Future.wait([
-        _getLiveCategories(),
+        _getLiveCategories(options: Options(extra: options)),
         _apiGet({
           'action': 'get_live_streams',
         }, options: Options(extra: options)),
