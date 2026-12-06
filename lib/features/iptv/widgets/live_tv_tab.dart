@@ -7,6 +7,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import '../providers/xtream_provider.dart';
 import '../providers/settings_provider.dart';
 import '../providers/favorites_provider.dart';
+import '../utils/live_group.dart';
 import '../screens/player_screen.dart';
 import '../../../core/models/iptv_models.dart';
 import '../../../core/models/playlist_config.dart';
@@ -378,6 +379,23 @@ class _LiveTVTabState extends ConsumerState<LiveTVTab>
 
   // ─── Channels ──────────────────────────────────────────────────────────────
 
+  /// Chaînes du groupe ouvert redemandées au fournisseur (noms des chaînes
+  /// d'événements à jour). Le catalogue reste affiché en attendant, ou si la
+  /// requête échoue.
+  List<Channel> _freshGroup(String name, List<Channel> cached) {
+    final ids = liveGroupCategoryIds(cached);
+    if (ids.isEmpty) return cached;
+    final fresh = ref.watch(
+      liveGroupFreshProvider((
+        playlist: widget.playlist,
+        name: name,
+        categoryIds: ids.join(','),
+      )),
+    );
+    final list = fresh.valueOrNull;
+    return list == null || list.isEmpty ? cached : list;
+  }
+
   Widget _buildChannelView(
     Map<String, List<Channel>> grouped,
     List<String> categories,
@@ -400,7 +418,7 @@ class _LiveTVTabState extends ConsumerState<LiveTVTab>
       );
     } else {
       kind = _ListKind.group;
-      channels = grouped[_openGroup] ?? const [];
+      channels = _freshGroup(_openGroup!, grouped[_openGroup] ?? const []);
     }
 
     final label = kind == _ListKind.group
