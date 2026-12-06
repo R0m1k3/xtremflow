@@ -10,6 +10,7 @@ import '../../../core/models/playlist_config.dart';
 import '../../../core/models/iptv_models.dart';
 import '../models/xtream_models.dart' as xm;
 import '../utils/catalogue.dart';
+import '../utils/live_group.dart';
 import '../../../core/api/authed_http.dart';
 import '../../../core/api/session_events.dart';
 import '../../../core/services/cache_service.dart';
@@ -343,6 +344,33 @@ class XtreamService {
       if (cached.isNotEmpty) return cached;
       throw Exception('Failed to fetch live channels: $e');
     }
+  }
+
+  /// Chaînes d'un groupe redemandées au fournisseur, sans aucun cache.
+  ///
+  /// Le catalogue complet reste en cache (des dizaines de milliers de
+  /// chaînes) ; les chaînes d'événements (sport) changent de nom au fil des
+  /// matchs, d'où cette requête légère à l'ouverture d'un groupe.
+  Future<List<Channel>> getFreshLiveGroup(
+    List<String> categoryIds,
+    String groupName,
+  ) async {
+    if (_currentPlaylist == null || categoryIds.isEmpty) return const [];
+    final noCache = Options(
+      extra: _cacheOptions.copyWith(policy: CachePolicy.noCache).toExtra(),
+    );
+    final responses = await Future.wait([
+      for (final id in categoryIds)
+        _apiGet({
+          'action': 'get_live_streams',
+          'category_id': id,
+        }, options: noCache),
+    ]);
+    return freshLiveGroup(
+      [for (final r in responses) r.data as List<dynamic>],
+      categoryIds,
+      groupName,
+    );
   }
 
   /// Persiste dans `localStorage` les petites entrées seulement.

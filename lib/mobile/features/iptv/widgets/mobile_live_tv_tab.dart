@@ -4,6 +4,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import '../../../../features/iptv/providers/xtream_provider.dart';
 import '../../../../features/iptv/providers/settings_provider.dart';
 import '../../../../features/iptv/providers/favorites_provider.dart';
+import '../../../../features/iptv/utils/live_group.dart';
 import '../../../../features/iptv/widgets/live_widgets.dart';
 import '../screens/mobile_player_screen.dart';
 import '../../../../core/models/iptv_models.dart';
@@ -188,7 +189,23 @@ class _MobileLiveTVTabState extends ConsumerState<MobileLiveTVTab> {
                   : null;
             }
             if (_selectedCategory != null) {
-              displayedChannels = groupedChannels[_selectedCategory] ?? [];
+              // Groupe redemandé au fournisseur à son ouverture : noms des
+              // chaînes d'événements à jour ; le catalogue en attendant.
+              final cached = groupedChannels[_selectedCategory] ?? <Channel>[];
+              final ids = liveGroupCategoryIds(cached);
+              final fresh = ids.isEmpty
+                  ? null
+                  : ref
+                      .watch(
+                        liveGroupFreshProvider((
+                          playlist: widget.playlist,
+                          name: _selectedCategory!,
+                          categoryIds: ids.join(','),
+                        )),
+                      )
+                      .valueOrNull;
+              displayedChannels =
+                  fresh == null || fresh.isEmpty ? cached : fresh;
             }
           }
 

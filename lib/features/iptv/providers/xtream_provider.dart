@@ -2,6 +2,7 @@ import 'dart:convert';
 import 'dart:html' as html;
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import '../../../core/models/iptv_models.dart';
 import '../../../core/models/playlist_config.dart';
 import '../services/xtream_service.dart';
 import 'settings_provider.dart';
@@ -145,6 +146,22 @@ final liveChannelsByPlaylistProvider =
     FutureProvider.family.autoDispose((ref, PlaylistConfig playlist) async {
   final service = ref.watch(xtreamServiceProvider(playlist));
   return await service.getLiveChannels();
+});
+
+/// Groupe du Direct à actualiser : IPTV, nom affiché et catégories fournisseur.
+typedef LiveGroupKey = ({
+  PlaylistConfig playlist,
+  String name,
+  String categoryIds,
+});
+
+/// Chaînes fraîches d'un groupe, redemandées à chaque ouverture (le provider
+/// est libéré quand on quitte le groupe). En attendant, ou en cas d'erreur,
+/// l'écran garde les chaînes du catalogue.
+final liveGroupFreshProvider = FutureProvider.family
+    .autoDispose<List<Channel>, LiveGroupKey>((ref, key) async {
+  final service = ref.watch(xtreamServiceProvider(key.playlist));
+  return service.getFreshLiveGroup(key.categoryIds.split(','), key.name);
 });
 
 /// EPG request key for family provider (combines playlist and streamId)
