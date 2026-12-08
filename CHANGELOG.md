@@ -2,6 +2,12 @@
 
 ## Non publié
 
+### ⏭️ Enregistrements : saut des pubs dans Jellyfin
+- **Coupures pub repérées après chaque enregistrement** : Comskip (compilé dans l'image, lié à un FFmpeg réduit aux décodeurs TV) analyse le fichier terminé, une analyse à la fois et en priorité basse. Les coupures sont inscrites dans le MKV comme chapitres `Commercial` (le reste en `Programme`) par un remux sans réencodage ; vignette intégrée et titre sont conservés, et le fichier n'est remplacé qu'une fois la copie complète
+- **Bouton « Passer » dans Jellyfin** via le plugin officiel Chapter Segments Provider, qui transforme ces chapitres en segments « Commercial » (réglage décrit dans le README). Un `X.edl` (format Kodi, type 3) est déposé à côté du fichier
+- **Rattrapage** : une minute après le démarrage, une fois les nouveaux essais de conversion en MKV terminés, les enregistrements terminés sans `.edl` (antérieurs à la fonction, analyse interrompue ou en échec) sont remis en file
+- `COMMERCIAL_DETECTION=false` coupe la détection ; `COMSKIP_INI` permet de fournir ses propres réglages
+
 ### 🧹 Ménage
 - **Réglages inertes retirés** : qualité du flux, taille du tampon, reconnexion automatique, cache EPG, mode de transcodage, lecture directe, horloge, ratio d'image et type de lecteur n'étaient lus par aucune partie de l'appli ni du serveur. Les écrans Réglages (ordinateur et mobile) ne gardent que ce qui agit : délai de connexion, accélération GPU, aperçu du Direct, adresse du serveur, filtres. Les anciens réglages enregistrés se lisent toujours
 - **Code mort supprimé** : écrans et services jamais appelés (horloge, EPG en surimpression, téléchargements, sous-titres, thème, cache mémoire d'images…), ainsi que les modèles Hive jamais enregistrés
