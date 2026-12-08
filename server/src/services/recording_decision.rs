@@ -107,9 +107,42 @@ pub fn ffmpeg_retry_delay(consecutive_failures: u32) -> std::time::Duration {
     std::time::Duration::from_secs(seconds.min(30))
 }
 
+/// Connexion terminée aussitôt ouverte : la source a envoyé un fichier
+/// (vidéo d'attente du fournisseur), pas un direct qui s'est coupé.
+pub fn ended_at_once(lasted: std::time::Duration) -> bool {
+    lasted < std::time::Duration::from_secs(3)
+}
+
+/// La connexion qui vient de finir répète, octet pour octet de longueur, la
+/// précédente terminée aussitôt : c'est la même vidéo d'attente renvoyée en
+/// boucle par le fournisseur (chaîne hors antenne). La garder collerait des
+/// centaines de copies dont l'horloge repart chaque fois à zéro.
+pub fn repeats_placeholder(
+    previous_short: Option<u64>,
+    bytes: u64,
+    lasted: std::time::Duration,
+) -> bool {
+    bytes > 0 && ended_at_once(lasted) && previous_short == Some(bytes)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn video_d_attente_repetee() {
+        let instant = std::time::Duration::from_millis(400);
+        let long = std::time::Duration::from_secs(600);
+        // Même taille, deux fois de suite, aussitôt terminée : à retirer.
+        assert!(repeats_placeholder(Some(14_472_616), 14_472_616, instant));
+        // Première fois : rien à comparer, on garde.
+        assert!(!repeats_placeholder(None, 14_472_616, instant));
+        // Taille différente : vrai contenu.
+        assert!(!repeats_placeholder(Some(14_472_616), 9_000_000, instant));
+        // Connexion restée ouverte : direct coupé, jamais retiré.
+        assert!(!repeats_placeholder(Some(14_472_616), 14_472_616, long));
+        assert!(!repeats_placeholder(Some(0), 0, instant));
+    }
 
     fn now() -> DateTime<Utc> {
         "2026-08-27T21:00:00Z".parse().unwrap()
