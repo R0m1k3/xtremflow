@@ -8,7 +8,7 @@ use crate::db::AppDatabase;
 use crate::models::Recording;
 use crate::services::recording_decision::{
     MissCause, OrphanAction, RecordingAction, decide_miss_cause, decide_orphan_action,
-    decide_recording_action, ffmpeg_retry_delay,
+    decide_recording_action, ended_at_once, ffmpeg_retry_delay, repeats_placeholder,
 };
 use crate::services::stream_capture;
 use crate::util::LockExt;
@@ -843,6 +843,9 @@ impl RecordingScheduler {
             }
         };
 
+        // Taille de la dernière connexion terminée aussitôt (vidéo d'attente
+        // possible du fournisseur), pour reconnaître ses répétitions.
+        let mut previous_short: Option<u64> = None;
         loop {
             if active.stop_reason.lock_ok().is_some() || Utc::now() >= end {
                 break;
@@ -865,6 +868,8 @@ impl RecordingScheduler {
             tokio::pin!(stop);
             let launched = Instant::now();
             let mut bytes = 0u64;
+            let _ = out.flush().await;
+            let offset = out.get_ref().metadata().await.map(|m| m.len()).ok();
             let opened = tokio::select! {
                 biased;
                 _ = stop.as_mut() => break,
@@ -901,6 +906,17 @@ impl RecordingScheduler {
             let _ = out.flush().await;
 
             let lasted = launched.elapsed();
+            if repeats_placeholder(previous_short, bytes, lasted)
+                && let Some(offset) = offset
+                && out.get_ref().set_len(offset).await.is_ok()
+            {
+                active.log(&format!(
+                    "[{}] La chaîne renvoie la même vidéo d'attente ({} Mo) : chaîne hors antenne ? Copie retirée.",
+                    now_display(),
+                    bytes / (1024 * 1024)
+                ));
+            }
+            previous_short = (bytes > 0 && ended_at_once(lasted)).then_some(bytes);
             let failures = {
                 let mut state = active.state.lock_ok();
                 // Une connexion restée saine repart du délai minimal.

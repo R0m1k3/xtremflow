@@ -1048,6 +1048,14 @@ impl Streaming {
                     attempt = 0;
                 }
                 println!("[Live Proxy] {id} : flux terminé après {}s ({bytes} octets)", lasted.as_secs());
+                // Un direct ne se termine pas aussitôt ouvert : c'est un
+                // fichier (vidéo d'attente « chaîne indisponible » de certains
+                // fournisseurs). Le recoller en boucle ferait remonter le
+                // temps au lecteur et à l'enregistrement : le client décide.
+                if crate::services::recording_decision::ended_at_once(lasted) {
+                    println!("[Live Proxy] {id} : réponse terminée aussitôt (vidéo d'attente ?), pas de reprise");
+                    break;
+                }
 
                 let mut next = None;
                 while next.is_none() && attempt < LIVE_PROXY_MAX_RETRIES {
